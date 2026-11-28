@@ -667,6 +667,7 @@ app.post('/verify-promo', (req, res) => {
 
 // Index produitsData pour le recalcul serveur (source de vérité des prix)
 const { produitsParMarque } = require('./data/produitsData');
+const { prixParContenance } = require('./data/prixParContenance.cjs');
 const ALL_PRODUCTS = Object.values(produitsParMarque).flat();
 const PRODUCT_BY_ID = new Map(ALL_PRODUCTS.map((p) => [String(p.id), p]));
 
@@ -730,10 +731,16 @@ async function recalculerMontantCommande(commande) {
       throw e;
     }
 
-    // Prix de référence (catalogue officiel)
-    const prixNormal = Number(prod.prix);
+        // Prix de référence : d'abord par contenance (nom du produit), sinon prix catalogue
+    const prixParCont = prixParContenance?.[prod.nom]?.[contenance];
+    const prixCatalogue = Number(prod.prix);
+
+    const prixNormal = Number.isFinite(Number(prixParCont)) && Number(prixParCont) > 0
+      ? Number(prixParCont)
+      : prixCatalogue;
+
     if (!Number.isFinite(prixNormal) || prixNormal <= 0) {
-      const e = new Error(`Prix invalide pour ${productId}`);
+      const e = new Error(`Prix invalide pour ${productId} (${contenance})`);
       e.status = 500; e.code = 'PRIX_INVALIDE';
       throw e;
     }
