@@ -868,17 +868,32 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
 // MODE SÉCURISÉ : recalcul serveur obligatoire
 // =====================================================
 
-if (commandeId) {
-      const commandeRef = db.collection('commandes').doc(String(commandeId));
-      const commandeSnap = await commandeRef.get();
+      if (commandeId) {
+  // 1) Chercher par ID Firestore direct (commandes normales)
+  let commandeRef = db.collection('commandes').doc(String(commandeId));
+  let commandeSnap = await commandeRef.get();
 
-      if (!commandeSnap.exists) {
-        return res.status(404).json({
-          error: 'COMMANDE_INTROUVABLE',
-          message: 'Cette commande est introuvable.'
-        });
-      }
+  // 2) Si non trouvée, chercher par guestOrderId (commandes invité migrées)
+  if (!commandeSnap.exists) {
+    const q = db.collection('commandes')
+      .where('guestOrderId', '==', String(commandeId))
+      .where('userId', '==', req.uid)
+      .limit(1);
 
+    const snapshot = await q.get();
+
+    if (!snapshot.empty) {
+      commandeSnap = snapshot.docs[0];
+      commandeRef = commandeSnap.ref;
+    }
+  }
+
+  if (!commandeSnap.exists) {
+    return res.status(404).json({
+      error: 'COMMANDE_INTROUVABLE',
+      message: 'Cette commande est introuvable.'
+    });
+  }
       const commande = commandeSnap.data();
 
       // La commande doit appartenir au client authentifié
