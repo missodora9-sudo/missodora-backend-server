@@ -69,6 +69,20 @@ console.log(
     : '❌ Clé API Brevo indisponible'
 );
 
+function toISO(value) {
+  if (!value) return null;
+  if (typeof value.toDate === 'function') return value.toDate().toISOString();
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === 'string') {
+    const d = new Date(value);
+    return isNaN(d.getTime()) ? null : d.toISOString();
+  }
+  if (typeof value === 'object' && typeof value.seconds === 'number') {
+    return new Date(value.seconds * 1000).toISOString();
+  }
+  return null;
+}
+
 const PORT = process.env.PORT || 10000;
 
 // =====================================================
@@ -1361,9 +1375,9 @@ app.get('/admin/orders', requireAdmin, async (req, res) => {
           adresseLivraison: data.adresseLivraison || null,
           stripePaymentIntentId: data.stripePaymentIntentId || null,
           stripePaymentStatus: data.stripePaymentStatus || null,
-          datePaiement: data.datePaiement ? data.datePaiement.toDate().toISOString() : null,
-          createdAt: data.createdAt ? data.createdAt.toDate().toISOString() : null,
-          updatedAt: data.updatedAt ? data.updatedAt.toDate().toISOString() : null
+          datePaiement: toISO(data.datePaiement),
+          createdAt: toISO(data.createdAt),
+          updatedAt: toISO(data.updatedAt)
         };
       })
       .filter((o) => {
@@ -1437,9 +1451,9 @@ app.get('/admin/orders/:id', requireAdmin, async (req, res) => {
         adresseLivraison: data.adresseLivraison || null,
         stripePaymentIntentId: data.stripePaymentIntentId || null,
         stripePaymentStatus: data.stripePaymentStatus || null,
-        datePaiement: data.datePaiement ? data.datePaiement.toDate().toISOString() : null,
-        createdAt: data.createdAt ? data.createdAt.toDate().toISOString() : null,
-        updatedAt: data.updatedAt ? data.updatedAt.toDate().toISOString() : null
+        datePaiement: toISO(data.datePaiement),
+        createdAt: toISO(data.createdAt),
+        updatedAt: toISO(data.updatedAt)
       }
     });
   } catch (error) {
