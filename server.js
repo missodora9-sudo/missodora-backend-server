@@ -1298,6 +1298,157 @@ app.post('/admin/users/:uid/unblock', requireAdmin, async (req, res) => {
 });
 
 // =====================================================
+// 📦 LISTE DE TOUTES LES COMMANDES (ADMIN)
+// =====================================================
+
+app.get('/admin/orders', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const limitRaw = parseInt(req.query.limit, 10);
+    const limit = Number.isFinite(limitRaw)
+      ? Math.min(Math.max(limitRaw, 1), 200)
+      : 100;
+
+    const statutFilter = String(req.query.statut || '').trim().toLowerCase();
+    const searchFilter = String(req.query.search || '').trim().toLowerCase();
+
+    let q = db.collection('commandes');
+    if (statutFilter) {
+      q = q.where('statut', '==', statutFilter);
+    }
+    q = q.orderBy('createdAt', 'desc').limit(Math.min(limit * 5, 500));
+
+    const snapshot = await q.get();
+
+    const uids = [...new Set(snapshot.docs.map((d) => d.data().userId).filter(Boolean))];
+    const userMap = new Map();
+
+    await Promise.all(
+      uids.map(async (uid) => {
+        try {
+          const u = await adminAuth.getUser(uid);
+          userMap.set(uid, {
+            email: u.email || null,
+            displayName: u.displayName || null,
+            disabled: u.disabled
+          });
+        } catch (_) {
+          userMap.set(uid, { email: null, displayName: null, disabled: null });
+        }
+      })
+    );
+
+    const orders = snapshot.docs
+      .map((docSnap) => {
+        const data = docSnap.data();
+        const client = userMap.get(data.userId) || {};
+        return {
+          id: docSnap.id,
+          userId: data.userId || null,
+          clientEmail: client.email || null,
+          clientName: client.displayName || null,
+          clientDisabled: client.disabled,
+          statut: data.statut || 'inconnu',
+          total: Number(data.total || 0),
+          montantRecalcule: Number(data.montantRecalcule || 0),
+          reductionAppliquee: Number(data.reductionAppliquee || 0),
+          codePromo: data.codePromo || null,
+          articlesCount: Array.isArray(data.articles) ? data.articles.length : 0,
+          articles: Array.isArray(data.articles) ? data.articles : [],
+          adresseLivraison: data.adresseLivraison || null,
+          stripePaymentIntentId: data.stripePaymentIntentId || null,
+          stripePaymentStatus: data.stripePaymentStatus || null,
+          datePaiement: data.datePaiement ? data.datePaiement.toDate().toISOString() : null,
+          createdAt: data.createdAt ? data.createdAt.toDate().toISOString() : null,
+          updatedAt: data.updatedAt ? data.updatedAt.toDate().toISOString() : null
+        };
+      })
+      .filter((o) => {
+        if (!searchFilter) return true;
+        return (
+          (o.clientEmail || '').toLowerCase().includes(searchFilter) ||
+          (o.clientName || '').toLowerCase().includes(searchFilter) ||
+          o.id.toLowerCase().includes(searchFilter) ||
+          (o.userId || '').toLowerCase().includes(searchFilter)
+        );
+      })
+      .slice(0, limit);
+
+    return res.json({
+      success: true,
+      orders,
+      count: orders.length
+    });
+  } catch (error) {
+    console.error('Erreur liste commandes admin:', error);
+    return res.status(500).json({ error: 'Impossible de récupérer les commandes' });
+  }
+});
+
+// =====================================================
+// 📦 DÉTAIL D'UNE COMMANDE (ADMIN)
+// =====================================================
+
+app.get('/admin/orders/:id', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const orderId = String(req.params.id || '').trim();
+    if (!orderId) {
+      return res.status(400).json({ error: 'ID commande requis' });
+    }
+
+    const docSnap = await db.collection('commandes').doc(orderId).get();
+    if (!docSnap.exists) {
+      return res.status(404).json({ error: 'Commande introuvable' });
+    }
+
+    const data = docSnap.data();
+
+    let client = { email: null, displayName: null, disabled: null };
+    if (data.userId) {
+      try {
+        const u = await adminAuth.getUser(data.userId);
+        client = {
+          email: u.email || null,
+          displayName: u.displayName || null,
+          disabled: u.disabled
+        };
+      } catch (_) {}
+    }
+
+    return res.json({
+      success: true,
+      order: {
+        id: docSnap.id,
+        userId: data.userId || null,
+        client,
+        statut: data.statut || 'inconnu',
+        total: Number(data.total || 0),
+        montantRecalcule: Number(data.montantRecalcule || 0),
+        reductionAppliquee: Number(data.reductionAppliquee || 0),
+        codePromo: data.codePromo || null,
+        articles: Array.isArray(data.articles) ? data.articles : [],
+        adresseLivraison: data.adresseLivraison || null,
+        stripePaymentIntentId: data.stripePaymentIntentId || null,
+        stripePaymentStatus: data.stripePaymentStatus || null,
+        datePaiement: data.datePaiement ? data.datePaiement.toDate().toISOString() : null,
+        createdAt: data.createdAt ? data.createdAt.toDate().toISOString() : null,
+        updatedAt: data.updatedAt ? data.updatedAt.toDate().toISOString() : null
+      }
+    });
+  } catch (error) {
+    console.error('Erreur détail commande admin:', error);
+    return res.status(500).json({ error: 'Impossible de charger la commande' });
+  }
+});
+
+// =====================================================
 // ❤️ SANTÉ DU SERVEUR
 // =====================================================
 
