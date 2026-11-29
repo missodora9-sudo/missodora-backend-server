@@ -945,8 +945,9 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         }
       }
 
+
 // =====================================================
-// 🔐 RÉUTILISER LE PAYMENTINTENT S'IL EST ENCORE VALIDE
+// 🔐 VÉRIFIER ET RÉUTILISER LE PAYMENTINTENT EXISTANT
 // =====================================================
 
 if (commande.stripePaymentIntentId) {
@@ -954,7 +955,7 @@ if (commande.stripePaymentIntentId) {
     commande.stripePaymentIntentId
   );
 
-  // Vérifier que ce paiement appartient bien à cette commande
+  // Vérifier l'identité de la commande et du client
   if (
     ancienIntent.metadata?.uid !== req.uid ||
     ancienIntent.metadata?.commandeId !== commandeRef.id ||
@@ -966,15 +967,7 @@ if (commande.stripePaymentIntentId) {
     });
   }
 
-  // Vérifier que le montant correspond toujours
-  if (ancienIntent.amount !== recalcul.montantCents) {
-    return res.status(409).json({
-      error: 'MONTANT_PAYMENT_INTENT_MODIFIE',
-      message: 'Le montant du paiement précédent ne correspond plus à la commande.'
-    });
-  }
-
-  // Le paiement a réellement réussi
+  // Un paiement réussi ne doit jamais être remplacé
   if (ancienIntent.status === 'succeeded') {
     return res.status(409).json({
       error: 'COMMANDE_DEJA_PAYEE',
@@ -983,7 +976,7 @@ if (commande.stripePaymentIntentId) {
     });
   }
 
-  // Paiement déjà en cours de traitement
+  // Un paiement en cours ne doit jamais être remplacé
   if (ancienIntent.status === 'processing') {
     return res.status(409).json({
       error: 'PAIEMENT_EN_COURS',
@@ -991,33 +984,63 @@ if (commande.stripePaymentIntentId) {
     });
   }
 
-  // Réutiliser un paiement encore utilisable
-  if (
-    ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(
-      ancienIntent.status
-    )
-  ) {
-    console.log('♻️ Réutilisation du PaymentIntent existant:', {
-      commandeId: commandeRef.id,
-      paymentIntentId: ancienIntent.id,
-      status: ancienIntent.status
-    });
+  // Si le montant a changé, vérifier si l'ancien paiement
+  // peut être annulé sans risque.
+  if (ancienIntent.amount !== recalcul.montantCents) {
 
-    return res.json({
-      clientSecret: ancienIntent.client_secret,
-      paymentIntentId: ancienIntent.id,
-      montantRecalcule: recalcul.montantCents
-    });
-  }
+    // Annulation automatique uniquement si :
+    // - le paiement attend un moyen de paiement ;
+    // - aucun moyen de paiement n'est associé.
+    if (
+      ancienIntent.status === 'requires_payment_method' &&
+      !ancienIntent.payment_method
+    ) {
+      console.log('♻️ Ancien PaymentIntent incomplet à remplacer:', {
+        paymentIntentId: ancienIntent.id,
+        ancienMontant: ancienIntent.amount,
+        nouveauMontant: recalcul.montantCents
+      });
 
-  // Si le PaymentIntent est annulé, on pourra en créer un nouveau
-  if (ancienIntent.status !== 'canceled') {
-    return res.status(409).json({
-      error: 'PAYMENT_INTENT_NON_REUTILISABLE',
-      message: 'Le paiement précédent doit être vérifié avant de recommencer.'
-    });
+      await stripe.paymentIntents.cancel(ancienIntent.id);
+
+      console.log('✅ Ancien PaymentIntent annulé:', ancienIntent.id);
+    } else {
+      return res.status(409).json({
+        error: 'MONTANT_PAYMENT_INTENT_MODIFIE',
+        message: 'Le paiement précédent doit être vérifié avant de modifier son montant.'
+      });
+    }
+  } else {
+
+    // Même montant : réutiliser le paiement existant
+    if (
+      ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(
+        ancienIntent.status
+      )
+    ) {
+      console.log('♻️ Réutilisation du PaymentIntent existant:', {
+        commandeId: commandeRef.id,
+        paymentIntentId: ancienIntent.id,
+        status: ancienIntent.status
+      });
+
+      return res.json({
+        clientSecret: ancienIntent.client_secret,
+        paymentIntentId: ancienIntent.id,
+        montantRecalcule: recalcul.montantCents
+      });
+    }
+
+    // Un paiement annulé peut être remplacé
+    if (ancienIntent.status !== 'canceled') {
+      return res.status(409).json({
+        error: 'PAYMENT_INTENT_NON_REUTILISABLE',
+        message: 'Le paiement précédent doit être vérifié avant de recommencer.'
+      });
+    }
   }
 }
+
       console.log('💳 Création PaymentIntent autorisée (mode sécurisé):', {
         uid: req.uid,
         commandeId,
