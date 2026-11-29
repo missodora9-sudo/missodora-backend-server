@@ -912,14 +912,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         });
       }
 
-      // Déjà payée ?
-      if (commande.stripePaymentIntentId) {
-        return res.status(409).json({
-          error: 'COMMANDE_DEJA_PAYEE',
-          message: 'Cette commande a déjà été payée.',
-          paymentIntentId: commande.stripePaymentIntentId
-        });
-      }
+ 
 
       // Recalcul serveur
       let recalcul;
@@ -952,6 +945,79 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         }
       }
 
+// =====================================================
+// 🔐 RÉUTILISER LE PAYMENTINTENT S'IL EST ENCORE VALIDE
+// =====================================================
+
+if (commande.stripePaymentIntentId) {
+  const ancienIntent = await stripe.paymentIntents.retrieve(
+    commande.stripePaymentIntentId
+  );
+
+  // Vérifier que ce paiement appartient bien à cette commande
+  if (
+    ancienIntent.metadata?.uid !== req.uid ||
+    ancienIntent.metadata?.commandeId !== commandeRef.id ||
+    ancienIntent.currency !== 'eur'
+  ) {
+    return res.status(409).json({
+      error: 'PAYMENT_INTENT_INCOHERENT',
+      message: 'Le paiement associé à cette commande doit être vérifié.'
+    });
+  }
+
+  // Vérifier que le montant correspond toujours
+  if (ancienIntent.amount !== recalcul.montantCents) {
+    return res.status(409).json({
+      error: 'MONTANT_PAYMENT_INTENT_MODIFIE',
+      message: 'Le montant du paiement précédent ne correspond plus à la commande.'
+    });
+  }
+
+  // Le paiement a réellement réussi
+  if (ancienIntent.status === 'succeeded') {
+    return res.status(409).json({
+      error: 'COMMANDE_DEJA_PAYEE',
+      message: 'Cette commande a déjà été payée.',
+      paymentIntentId: ancienIntent.id
+    });
+  }
+
+  // Paiement déjà en cours de traitement
+  if (ancienIntent.status === 'processing') {
+    return res.status(409).json({
+      error: 'PAIEMENT_EN_COURS',
+      message: 'Votre paiement est en cours de traitement.'
+    });
+  }
+
+  // Réutiliser un paiement encore utilisable
+  if (
+    ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(
+      ancienIntent.status
+    )
+  ) {
+    console.log('♻️ Réutilisation du PaymentIntent existant:', {
+      commandeId: commandeRef.id,
+      paymentIntentId: ancienIntent.id,
+      status: ancienIntent.status
+    });
+
+    return res.json({
+      clientSecret: ancienIntent.client_secret,
+      paymentIntentId: ancienIntent.id,
+      montantRecalcule: recalcul.montantCents
+    });
+  }
+
+  // Si le PaymentIntent est annulé, on pourra en créer un nouveau
+  if (ancienIntent.status !== 'canceled') {
+    return res.status(409).json({
+      error: 'PAYMENT_INTENT_NON_REUTILISABLE',
+      message: 'Le paiement précédent doit être vérifié avant de recommencer.'
+    });
+  }
+}
       console.log('💳 Création PaymentIntent autorisée (mode sécurisé):', {
         uid: req.uid,
         commandeId,
@@ -966,7 +1032,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         automatic_payment_methods: { enabled: true },
         metadata: {
           uid: req.uid,
-          commandeId: String(commandeId),
+          commandeId: commandeRef.id,
           integration_check: 'accept_a_payment'
         }
       });
