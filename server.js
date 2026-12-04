@@ -1,4 +1,4 @@
-﻿
+
 const express = require('express');
 const cors = require('cors');
 const Stripe = require('stripe');
@@ -20,13 +20,13 @@ const {
 const { getAuth } = require('firebase-admin/auth');
 
 // =====================================================
-// âš¡ CONFIGURATION ENVIRONNEMENT
+// ⚡ CONFIGURATION ENVIRONNEMENT
 // =====================================================
 
 dotenv.config({ override: false });
 
 // =====================================================
-// ðŸ” INITIALISATION UNIQUE FIREBASE ADMIN
+// 🔐 INITIALISATION UNIQUE FIREBASE ADMIN
 // =====================================================
 
 const isIsolatedTest = process.env.MISSODORA_ENV === 'test';
@@ -36,11 +36,11 @@ if (isIsolatedTest) {
   const expectedProject = 'demo-no-project';
 
   if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8080') {
-    throw new Error('ISOLATION REFUSÃ‰E : Firestore Emulator incorrect.');
+    throw new Error('ISOLATION REFUSÉE : Firestore Emulator incorrect.');
   }
 
   if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9099') {
-    throw new Error('ISOLATION REFUSÃ‰E : Authentication Emulator incorrect.');
+    throw new Error('ISOLATION REFUSÉE : Authentication Emulator incorrect.');
   }
 
   const configuredProjects = [
@@ -50,16 +50,16 @@ if (isIsolatedTest) {
   ].filter(Boolean);
 
   if (configuredProjects.some(id => id !== expectedProject)) {
-    throw new Error('ISOLATION REFUSÃ‰E : identifiant de projet incompatible.');
+    throw new Error('ISOLATION REFUSÉE : identifiant de projet incompatible.');
   }
 
   if (!process.env.STRIPE_SECRET_KEY ||
       !process.env.STRIPE_SECRET_KEY.startsWith('sk_test_')) {
-    throw new Error('ISOLATION REFUSÃ‰E : Stripe doit Ãªtre en mode TEST.');
+    throw new Error('ISOLATION REFUSÉE : Stripe doit être en mode TEST.');
   }
 
-  console.log('MODE TEST ISOLÃ‰ : demo-no-project');
-  console.log('ClÃ© Firebase de production : non utilisÃ©e');
+  console.log('MODE TEST ISOLÉ : demo-no-project');
+  console.log('Clé Firebase de production : non utilisée');
 }
 
 let db = null;
@@ -80,7 +80,7 @@ try {
       '/etc/secrets/missodora-c1ced-firebase-adminsdk-fbsvc-6713db9fbe.json';
 
     if (!fs.existsSync(firebaseKeyPath)) {
-      console.error('âŒ Fichier Firebase Admin introuvable');
+      console.error('❌ Fichier Firebase Admin introuvable');
     } else {
       const serviceAccount = JSON.parse(
         fs.readFileSync(firebaseKeyPath, 'utf8')
@@ -100,12 +100,12 @@ try {
     db = getFirestore();
     adminAuth = getAuth();
 
-    console.log('âœ… Firebase Admin connectÃ© avec succÃ¨s');
-    console.log('âœ… Firestore disponible');
-    console.log('âœ… Firebase Authentication Admin prÃªt');
+    console.log('✅ Firebase Admin connecté avec succès');
+    console.log('✅ Firestore disponible');
+    console.log('✅ Firebase Authentication Admin prêt');
   }
 } catch (error) {
-  console.error('âŒ Erreur initialisation Firebase Admin:', error.message);
+  console.error('❌ Erreur initialisation Firebase Admin:', error.message);
 
   if (isIsolatedTest) {
     throw error;
@@ -115,8 +115,8 @@ const brevoConfigured = !isIsolatedTest && !!process.env.BREVO_API_KEY;
 
 console.log(
   brevoConfigured
-    ? 'âœ… Service e-mail Brevo configurÃ©'
-    : 'âŒ ClÃ© API Brevo indisponible'
+    ? '✅ Service e-mail Brevo configuré'
+    : '❌ Clé API Brevo indisponible'
 );
 
 function toISO(value) {
@@ -134,8 +134,8 @@ function toISO(value) {
 }
 
 // =====================================================
-// ðŸ‘¤ INFORMATIONS CLIENT D'UNE COMMANDE
-// PrioritÃ© au snapshot conservÃ© dans la commande.
+// 👤 INFORMATIONS CLIENT D'UNE COMMANDE
+// Priorité au snapshot conservé dans la commande.
 // Firebase Auth sert uniquement de secours historique.
 // =====================================================
 
@@ -162,7 +162,7 @@ async function getCommandeClientInfo(data) {
       displayName = displayName || firebaseUser.displayName || null;
       disabled = firebaseUser.disabled;
     } catch (_) {
-      // Le compte peut avoir Ã©tÃ© supprimÃ©.
+      // Le compte peut avoir été supprimé.
       // Les informations du snapshot restent utilisables.
     }
   }
@@ -180,24 +180,24 @@ async function getCommandeClientInfo(data) {
 const PORT = process.env.PORT || 10000;
 
 // =====================================================
-// âš ï¸ GESTION DES ERREURS
+// ⚠️ GESTION DES ERREURS
 // =====================================================
 
 process.on('uncaughtException', (error) => {
-  console.error('âŒ Uncaught Exception:', error);
+  console.error('❌ Uncaught Exception:', error);
 });
 
 process.on('unhandledRejection', (reason, promise) => {
-  console.error('âŒ Unhandled Rejection:', promise, reason);
+  console.error('❌ Unhandled Rejection:', promise, reason);
 });
 
 // =====================================================
-// ðŸ’³ STRIPE
+// 💳 STRIPE
 // =====================================================
 
 console.log(
   'STRIPE_SECRET_KEY:',
-  process.env.STRIPE_SECRET_KEY ? 'âœ“ PrÃ©sente' : 'âœ— Manquante'
+  process.env.STRIPE_SECRET_KEY ? '✓ Présente' : '✗ Manquante'
 );
 
 let stripe;
@@ -206,15 +206,15 @@ if (
   !process.env.STRIPE_SECRET_KEY ||
   !process.env.STRIPE_SECRET_KEY.startsWith('sk_')
 ) {
-  console.error('âŒ STRIPE_SECRET_KEY manquante ou incorrecte');
-  console.log('âš ï¸ Serveur dÃ©marrÃ© sans Stripe');
+  console.error('❌ STRIPE_SECRET_KEY manquante ou incorrecte');
+  console.log('⚠️ Serveur démarré sans Stripe');
 } else {
   stripe = Stripe(process.env.STRIPE_SECRET_KEY);
-  console.log('âœ… Stripe configurÃ©');
+  console.log('✅ Stripe configuré');
 }
 
 // =====================================================
-// ðŸš€ EXPRESS
+// 🚀 EXPRESS
 // =====================================================
 
 const app = express();
@@ -227,15 +227,15 @@ app.use(cors({
 
 
  // =====================================================
- // STRIPE WEBHOOK â€” CONFIRMATION DES PAIEMENTS
- // Cette route doit Ãªtre AVANT express.json()
+ // STRIPE WEBHOOK — CONFIRMATION DES PAIEMENTS
+ // Cette route doit être AVANT express.json()
  // =====================================================
 
 
 app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (req, res) => {
   if (!stripe || !db || !process.env.STRIPE_WEBHOOK_SECRET) {
     console.error('[STRIPE WEBHOOK] Configuration manquante');
-    return res.status(503).send('Webhook non configurÃ©');
+    return res.status(503).send('Webhook non configuré');
   }
 
   let event;
@@ -263,8 +263,8 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
     const attemptId = String(paymentIntent.metadata?.attemptId || '');
 
     if (!uid || !commandeId) {
-      console.error('[STRIPE WEBHOOK] MÃ©tadonnÃ©es manquantes');
-      return res.status(400).send('MÃ©tadonnÃ©es manquantes');
+      console.error('[STRIPE WEBHOOK] Métadonnées manquantes');
+      return res.status(400).send('Métadonnées manquantes');
     }
 
     const commandeRef = db.collection('commandes').doc(commandeId);
@@ -291,7 +291,7 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
       if (String(commande.userId || '') !== uid) {
         transaction.create(eventRef, {
           status: 'rejected',
-          reason: 'PropriÃ©taire incorrect',
+          reason: 'Propriétaire incorrect',
           commandeId,
           createdAt: new Date()
         });
@@ -300,7 +300,7 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
 
       const tentative = commande.paymentCreationAttempt || null;
 
-      // Nouvelle mÃ©thode : vÃ©rification de la tentative
+      // Nouvelle méthode : vérification de la tentative
       if (attemptId) {
         if (
           !tentative ||
@@ -323,7 +323,7 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
 ) {
   transaction.create(eventRef, {
     status: 'rejected',
-    reason: 'Statut de tentative non autorisÃ©',
+    reason: 'Statut de tentative non autorisé',
     commandeId,
     attemptId,
     tentativeStatus: tentative.status || null,
@@ -338,7 +338,7 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
         ) {
           transaction.create(eventRef, {
             status: 'rejected',
-            reason: 'PaymentIntent diffÃ©rent de celui de la tentative',
+            reason: 'PaymentIntent différent de celui de la tentative',
             commandeId,
             attemptId,
             createdAt: new Date()
@@ -346,7 +346,7 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
           return;
         }
       } else {
-        // CompatibilitÃ© avec les anciens paiements
+        // Compatibilité avec les anciens paiements
         if (
           String(commande.stripePaymentIntentId || '') !== paymentIntent.id
         ) {
@@ -384,11 +384,11 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
         return;
       }
 
-if (commande.statut === 'payÃ©e') {
+if (commande.statut === 'payée') {
   const memePaymentIntent =
     String(commande.stripePaymentIntentId || '') === paymentIntent.id;
 
-  // Nettoyage uniquement si c'est bien le mÃªme paiement.
+  // Nettoyage uniquement si c'est bien le même paiement.
   if (memePaymentIntent && attemptId) {
     transaction.update(commandeRef, {
       stripePaymentStatus: 'succeeded',
@@ -406,8 +406,8 @@ if (commande.statut === 'payÃ©e') {
   transaction.create(eventRef, {
     status: memePaymentIntent ? 'already_paid' : 'rejected',
     reason: memePaymentIntent
-      ? 'Paiement dÃ©jÃ  enregistrÃ©'
-      : 'Commande dÃ©jÃ  payÃ©e par un autre PaymentIntent',
+      ? 'Paiement déjà enregistré'
+      : 'Commande déjà payée par un autre PaymentIntent',
     commandeId,
     paymentIntentId: paymentIntent.id,
     createdAt: new Date()
@@ -428,7 +428,7 @@ if (commande.statut === 'payÃ©e') {
       }
 
       const miseAJour = {
-        statut: 'payÃ©e',
+        statut: 'payée',
         datePaiement: new Date(),
         stripePaymentIntentId: paymentIntent.id,
         stripePaymentStatus: 'succeeded',
@@ -474,7 +474,7 @@ app.use(express.json());
 
 	
  // =====================================================
- // ðŸ” PROTECTION DES ROUTES ADMINISTRATEUR
+ // 🔐 PROTECTION DES ROUTES ADMINISTRATEUR
  // =====================================================
 
 const requireAdmin = async (req, res, next) => {
@@ -498,7 +498,7 @@ const requireAdmin = async (req, res, next) => {
 
     if (decodedToken.admin !== true) {
       return res.status(403).json({
-        error: 'AccÃ¨s administrateur refusÃ©'
+        error: 'Accès administrateur refusé'
       });
     }
 
@@ -509,14 +509,14 @@ const requireAdmin = async (req, res, next) => {
     console.error('Erreur authentification admin:', error.message);
 
     return res.status(401).json({
-      error: 'Jeton invalide ou expirÃ©'
+      error: 'Jeton invalide ou expiré'
     });
   }
 };
 
 
 // =====================================================
-// ðŸ” PROTECTION DES ROUTES CLIENTS CONNECTÃ‰S
+// 🔐 PROTECTION DES ROUTES CLIENTS CONNECTÉS
 // =====================================================
 
 const requireUser = async (req, res, next) => {
@@ -540,10 +540,10 @@ const requireUser = async (req, res, next) => {
 
     req.uid = decodedToken.uid;
 
-    // Date de la derniÃ¨re authentification rÃ©elle du client
+    // Date de la dernière authentification réelle du client
     req.authTime = Number(decodedToken.auth_time || 0);
 
-    // Fournisseur utilisÃ© pour l'authentification
+    // Fournisseur utilisé pour l'authentification
     req.authProvider =
       decodedToken.firebase?.sign_in_provider || null;
 
@@ -560,10 +560,10 @@ const requireUser = async (req, res, next) => {
 
 
 // =====================================================
-// ðŸ“§ VÃ‰RIFICATION DE L'ADRESSE E-MAIL DE CONTACT
+// 📧 VÉRIFICATION DE L'ADRESSE E-MAIL DE CONTACT
 // =====================================================
 
-// ENVOYER UN CODE Ã€ L'ADRESSE DU PROFIL
+// ENVOYER UN CODE À L'ADRESSE DU PROFIL
 app.post('/account/delete', requireUser, async (req, res) => {
   try {
     if (!db || !adminAuth) {
@@ -572,7 +572,7 @@ app.post('/account/delete', requireUser, async (req, res) => {
       });
     }
 
-    // Une authentification rÃ©cente est obligatoire.
+    // Une authentification récente est obligatoire.
     const now = Math.floor(Date.now() / 1000);
     const authAge = now - Number(req.authTime || 0);
 
@@ -591,12 +591,12 @@ app.post('/account/delete', requireUser, async (req, res) => {
   authUser.customClaims?.admin === true
 ) {
   return res.status(403).json({
-    error: 'Le compte administrateur ne peut pas Ãªtre supprimÃ©.',
+    error: 'Le compte administrateur ne peut pas être supprimé.',
     code: 'ADMIN_ACCOUNT_PROTECTED'
   });
 }
 
-    // VÃ©rification des commandes : aucune commande payable ne doit rester.
+    // Vérification des commandes : aucune commande payable ne doit rester.
     const ordersSnapshot = await db.collection('commandes')
       .where('userId', '==', req.uid)
       .get();
@@ -608,16 +608,16 @@ app.post('/account/delete', requireUser, async (req, res) => {
 
 if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiement') {
         return res.status(409).json({
-          error: 'Une commande est encore en attente. Veuillez la rÃ©gler ou contacter MissOdora.',
+          error: 'Une commande est encore en attente. Veuillez la régler ou contacter MissOdora.',
           code: 'ACCOUNT_HAS_PENDING_ORDERS'
         });
       }
 
-      // VÃ©rification directe auprÃ¨s de Stripe des paiements incertains.
+      // Vérification directe auprès de Stripe des paiements incertains.
       if (commande.stripePaymentIntentId) {
         if (typeof stripe === 'undefined' || !stripe) {
           return res.status(503).json({
-            error: 'VÃ©rification du paiement impossible. RÃ©essayez ultÃ©rieurement.',
+            error: 'Vérification du paiement impossible. Réessayez ultérieurement.',
             code: 'STRIPE_UNAVAILABLE'
           });
         }
@@ -630,19 +630,19 @@ if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiem
           );
         } catch (stripeError) {
           console.error(
-            '[ACCOUNT DELETE] VÃ©rification Stripe impossible:',
+            '[ACCOUNT DELETE] Vérification Stripe impossible:',
             stripeError.message
           );
 
           return res.status(503).json({
-            error: 'Impossible de vÃ©rifier un paiement associÃ© Ã  une commande.',
+            error: 'Impossible de vérifier un paiement associé à une commande.',
             code: 'PAYMENT_VERIFICATION_FAILED'
           });
         }
 
         if (!['succeeded', 'canceled'].includes(paymentIntent.status)) {
         return res.status(409).json({
-         error: 'Un paiement est encore en cours ou nÃ©cessite une action. La suppression est temporairement bloquÃ©e.',
+         error: 'Un paiement est encore en cours ou nécessite une action. La suppression est temporairement bloquée.',
          code: 'PAYMENT_IN_PROGRESS'
       });
        }
@@ -657,8 +657,8 @@ if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiem
       verificationRef.get()
     ]);
 
-    // Suppression des donnÃ©es de profil uniquement.
-    // Les commandes et leurs factures ne sont jamais supprimÃ©es.
+    // Suppression des données de profil uniquement.
+    // Les commandes et leurs factures ne sont jamais supprimées.
     const deleteBatch = db.batch();
 
     if (profileSnapshot.exists) {
@@ -698,11 +698,11 @@ if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiem
       throw authError;
     }
 
-    console.log('[ACCOUNT DELETE] Compte supprimÃ© :', req.uid);
+    console.log('[ACCOUNT DELETE] Compte supprimé :', req.uid);
 
     return res.json({
       success: true,
-      message: 'Votre compte a Ã©tÃ© supprimÃ©. Vos commandes payÃ©es et leurs factures sont conservÃ©es.'
+      message: 'Votre compte a été supprimé. Vos commandes payées et leurs factures sont conservées.'
     });
 
   } catch (error) {
@@ -845,7 +845,7 @@ const resultatLimite = await db.runTransaction(async (transaction) => {
 
 if (resultatLimite.bloque) {
   return res.status(429).json({
-    error: 'Trop de demandes de vÃ©rification. Veuillez patienter avant de rÃ©essayer.',
+    error: 'Trop de demandes de vérification. Veuillez patienter avant de réessayer.',
     retryAfterSeconds: resultatLimite.attente
   });
 }
@@ -886,24 +886,24 @@ try {
         to: [
           { email }
         ],
-        subject: 'Votre code de vÃ©rification MissOdora',
+        subject: 'Votre code de vérification MissOdora',
         textContent:
           `Bonjour,\n\n` +
-          `Votre code de vÃ©rification MissOdora est : ${code}\n\n` +
+          `Votre code de vérification MissOdora est : ${code}\n\n` +
           `Ce code est valable pendant 10 minutes.\n\n` +
-          `Si vous n'avez pas demandÃ© cette vÃ©rification, ignorez cet e-mail.\n\n` +
-          `L'Ã©quipe MissOdora`,
+          `Si vous n'avez pas demandé cette vérification, ignorez cet e-mail.\n\n` +
+          `L'équipe MissOdora`,
         htmlContent: `
           <div style="font-family:Arial,sans-serif;max-width:520px;margin:auto;padding:24px;color:#222">
             <h2 style="color:#b08d45">MissOdora</h2>
             <p>Bonjour,</p>
-            <p>Voici votre code de vÃ©rification :</p>
+            <p>Voici votre code de vérification :</p>
             <div style="font-size:32px;font-weight:bold;letter-spacing:8px;padding:18px;background:#f7f3eb;text-align:center">
               ${code}
             </div>
             <p>Ce code est valable pendant <strong>10 minutes</strong>.</p>
-            <p>Si vous n'avez pas demandÃ© cette vÃ©rification, ignorez cet e-mail.</p>
-            <p>L'Ã©quipe MissOdora</p>
+            <p>Si vous n'avez pas demandé cette vérification, ignorez cet e-mail.</p>
+            <p>L'équipe MissOdora</p>
           </div>
         `
       })
@@ -919,7 +919,7 @@ try {
       errorBody
     );
 
-    throw new Error('Ã‰chec de lâ€™envoi via Brevo');
+    throw new Error('Échec de l’envoi via Brevo');
   }
 
 } 
@@ -929,14 +929,14 @@ try {
   console.error('Erreur envoi e-mail Brevo:', mailError.message);
 
   return res.status(502).json({
-    error: 'Impossible dâ€™envoyer le code. VÃ©rifiez votre adresse e-mail ou rÃ©essayez plus tard.'
+    error: 'Impossible d’envoyer le code. Vérifiez votre adresse e-mail ou réessayez plus tard.'
   });
 }
 
 	
 	
 
-    console.log('ðŸ“§ Code de vÃ©rification envoyÃ© Ã  :', email);
+    console.log('📧 Code de vérification envoyé à :', email);
 
     return res.json({
       success: true,
@@ -944,21 +944,21 @@ try {
     });
 
   } catch (error) {
-    console.error('Erreur demande vÃ©rification e-mail:', error);
+    console.error('Erreur demande vérification e-mail:', error);
 
     return res.status(500).json({
-      error: 'Erreur lors de la demande de vÃ©rification'
+      error: 'Erreur lors de la demande de vérification'
     });
   }
 });
 
 
-// CONFIRMER LE CODE REÃ‡U
+// CONFIRMER LE CODE REÇU
 app.post('/profile/email-verification/confirm', requireUser, async (req, res) => {
   try {
     if (!db) {
       return res.status(503).json({
-        error: 'Base de donnÃ©es indisponible'
+        error: 'Base de données indisponible'
       });
     }
 
@@ -966,7 +966,7 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
 
     if (!/^\d{6}$/.test(code)) {
       return res.status(400).json({
-        error: 'Veuillez saisir un code Ã  6 chiffres.'
+        error: 'Veuillez saisir un code à 6 chiffres.'
       });
     }
 
@@ -982,7 +982,7 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
 
     if (!userDoc.exists || !verificationDoc.exists) {
       return res.status(400).json({
-        error: 'Aucune demande de vÃ©rification en cours. Demandez un nouveau code.'
+        error: 'Aucune demande de vérification en cours. Demandez un nouveau code.'
       });
     }
 
@@ -991,12 +991,12 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
 
     const currentEmail = String(userData.email || '').trim().toLowerCase();
 
-    // Le code ne doit plus fonctionner si l'adresse du profil a changÃ©.
+    // Le code ne doit plus fonctionner si l'adresse du profil a changé.
     if (!currentEmail || currentEmail !== verificationData.email) {
       await verificationRef.delete();
 
       return res.status(400).json({
-        error: 'Votre adresse e-mail a changÃ©. Demandez un nouveau code.'
+        error: 'Votre adresse e-mail a changé. Demandez un nouveau code.'
       });
     }
 
@@ -1004,7 +1004,7 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
       await verificationRef.delete();
 
       return res.status(400).json({
-        error: 'Le code a expirÃ©. Demandez un nouveau code.'
+        error: 'Le code a expiré. Demandez un nouveau code.'
       });
     }
 
@@ -1047,7 +1047,7 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
 
     await verificationRef.delete();
 
-    console.log('âœ… Adresse de contact vÃ©rifiÃ©e pour :', req.uid);
+    console.log('✅ Adresse de contact vérifiée pour :', req.uid);
 
     return res.json({
       success: true,
@@ -1066,7 +1066,7 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
 
 
 // =====================================================
-// ðŸŽ CODES PROMOTIONNELS
+// 🎁 CODES PROMOTIONNELS
 // =====================================================
 
 const promoCodes = {
@@ -1077,7 +1077,7 @@ const promoCodes = {
 };
 
 app.post('/verify-promo', (req, res) => {
-  console.log('ðŸ“¨ RequÃªte /verify-promo:', req.body);
+  console.log('📨 Requête /verify-promo:', req.body);
 
   const { code } = req.body;
 
@@ -1095,7 +1095,7 @@ app.post('/verify-promo', (req, res) => {
     return res.json({
       valid: true,
       reduction,
-      message: `Code promo valide : ${reduction}% de rÃ©duction !`
+      message: `Code promo valide : ${reduction}% de réduction !`
     });
   }
 
@@ -1107,27 +1107,27 @@ app.post('/verify-promo', (req, res) => {
 });
 
 // =====================================================
-// ðŸ’³ CRÃ‰ATION PAYMENT INTENT
+// 💳 CRÉATION PAYMENT INTENT
 // =====================================================
 
 
 // =====================================================
-// ðŸ’³ CRÃ‰ATION PAYMENT INTENT â€” CLIENT VÃ‰RIFIÃ‰ OBLIGATOIRE
+// 💳 CRÉATION PAYMENT INTENT — CLIENT VÉRIFIÉ OBLIGATOIRE
 // =====================================================
 
-// Index produitsData pour le recalcul serveur (source de vÃ©ritÃ© des prix)
+// Index produitsData pour le recalcul serveur (source de vérité des prix)
 const { produitsParMarque } = require('./data/produitsData');
 const { prixParContenance } = require('./data/prixParContenance.cjs');
 const ALL_PRODUCTS = Object.values(produitsParMarque).flat();
 const PRODUCT_BY_ID = new Map(ALL_PRODUCTS.map((p) => [String(p.id), p]));
 
-// Statuts autorisÃ©s pour le paiement
+// Statuts autorisés pour le paiement
 const STATUTS_PAYABLES = [
   'en_attente',
   'pending',
   'en attente',
   'en attente de paiement',
-  'non payÃ©'
+  'non payé'
 ];
 
 function estStatutPayable(statut) {
@@ -1137,7 +1137,7 @@ function estStatutPayable(statut) {
 }
 
 // Recalcul serveur du montant d'une commande.
-// Retourne { montantCents, detail } ou lÃ¨ve une erreur avec { status, code, message }.
+// Retourne { montantCents, detail } ou lève une erreur avec { status, code, message }.
 async function recalculerMontantCommande(commande) {
   const articles = Array.isArray(commande.articles) ? commande.articles : [];
   if (articles.length === 0) {
@@ -1189,7 +1189,7 @@ async function recalculerMontantCommande(commande) {
       throw e;
     }
 
-        // Prix de rÃ©fÃ©rence : d'abord par contenance (nom du produit), sinon prix catalogue
+        // Prix de référence : d'abord par contenance (nom du produit), sinon prix catalogue
     const prixParCont = prixParContenance?.[prod.nom]?.[contenance];
     const prixCatalogue = Number(prod.prix);
 
@@ -1203,7 +1203,7 @@ async function recalculerMontantCommande(commande) {
       throw e;
     }
 
-    // Prix appliquÃ© : flash si Ã©ligible, sinon normal
+    // Prix appliqué : flash si éligible, sinon normal
     let prixUnitaire = prixNormal;
     let source = 'normal';
 
@@ -1231,7 +1231,7 @@ async function recalculerMontantCommande(commande) {
     });
   }
 
-  // Appliquer la rÃ©duction promo (si la commande en a une)
+  // Appliquer la réduction promo (si la commande en a une)
   const reduction = Number(commande.reductionAppliquee || 0);
   if (Number.isFinite(reduction) && reduction > 0 && reduction < 100) {
     totalCents = Math.round(totalCents * (1 - reduction / 100));
@@ -1244,17 +1244,17 @@ app.post('/create-payment-intent', requireUser, async (req, res) => {
   try {
     if (!stripe) {
       return res.status(503).json({
-        error: 'Stripe non configurÃ© sur le serveur'
+        error: 'Stripe non configuré sur le serveur'
       });
     }
 
     if (!db) {
       return res.status(503).json({
-        error: 'Base de donnÃ©es indisponible'
+        error: 'Base de données indisponible'
       });
     }
 
-    // VÃ©rifier le profil du client connectÃ©
+    // Vérifier le profil du client connecté
     const userDoc = await db
       .collection('users')
       .doc(req.uid)
@@ -1276,7 +1276,7 @@ app.post('/create-payment-intent', requireUser, async (req, res) => {
       .trim()
       .toLowerCase();
 
-    // VÃ©rification obligatoire de l'adresse de contact MissOdora
+    // Vérification obligatoire de l'adresse de contact MissOdora
     const emailVerified =
       userData.emailContactVerified === true &&
       email !== '' &&
@@ -1285,12 +1285,12 @@ app.post('/create-payment-intent', requireUser, async (req, res) => {
     if (!emailVerified) {
       return res.status(403).json({
         error: 'EMAIL_NOT_VERIFIED',
-        message: 'Veuillez vÃ©rifier votre adresse e-mail de contact avant de procÃ©der au paiement.'
+        message: 'Veuillez vérifier votre adresse e-mail de contact avant de procéder au paiement.'
       });
     }
 
     const { commandeId, expectedAmount, codePromo } = req.body;
-	console.log('ðŸ“¥ /create-payment-intent reÃ§u:', {
+	console.log('📥 /create-payment-intent reçu:', {
   uid: req.uid,
   commandeId,
   expectedAmount,
@@ -1303,7 +1303,7 @@ const codePromoNormalise =
 const reductionPromo = codePromoNormalise
   ? promoCodes[codePromoNormalise]
   : 0;
-  console.log('ðŸŽ Promo backend:', {
+  console.log('🎁 Promo backend:', {
   codePromoNormalise: codePromoNormalise || null,
   reductionPromo,
 });
@@ -1323,7 +1323,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
 }
 
 // =====================================================
-// MODE SÃ‰CURISÃ‰ : recalcul serveur obligatoire
+// MODE SÉCURISÉ : recalcul serveur obligatoire
 // =====================================================
 
       if (commandeId) {
@@ -1331,7 +1331,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
   let commandeRef = db.collection('commandes').doc(String(commandeId));
   let commandeSnap = await commandeRef.get();
 
-  // 2) Si non trouvÃ©e, chercher par guestOrderId (commandes invitÃ© migrÃ©es)
+  // 2) Si non trouvée, chercher par guestOrderId (commandes invité migrées)
   if (!commandeSnap.exists) {
     const q = db.collection('commandes')
       .where('guestOrderId', '==', String(commandeId))
@@ -1354,7 +1354,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
   }
       const commande = commandeSnap.data();
 
-      // La commande doit appartenir au client authentifiÃ©
+      // La commande doit appartenir au client authentifié
       if (String(commande.userId || '') !== req.uid) {
         return res.status(403).json({
           error: 'COMMANDE_NON_AUTORISEE',
@@ -1362,11 +1362,11 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         });
       }
 
-      // La commande doit Ãªtre payante (statut en attente)
+      // La commande doit être payante (statut en attente)
       if (!estStatutPayable(commande.statut)) {
         return res.status(409).json({
           error: 'COMMANDE_NON_PAYABLE',
-          message: `Cette commande n'est pas dans un Ã©tat payable (statut: ${commande.statut || 'inconnu'}).`
+          message: `Cette commande n'est pas dans un état payable (statut: ${commande.statut || 'inconnu'}).`
         });
       }
 
@@ -1387,14 +1387,14 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         });
       }
 
-      // Comparer avec le montant attendu cÃ´tÃ© client (si fourni)
+      // Comparer avec le montant attendu côté client (si fourni)
       const expected = Number(expectedAmount);
       if (Number.isFinite(expected) && expected > 0) {
         const ecart = Math.abs(recalcul.montantCents - expected);
         if (ecart > 1) {
           return res.status(409).json({
             error: 'MONTANT_MODIFIE',
-            message: 'Le prix de votre commande a changÃ©. VÃ©rifiez le nouveau montant avant de payer.',
+            message: 'Le prix de votre commande a changé. Vérifiez le nouveau montant avant de payer.',
             montantRecalcule: recalcul.montantCents,
             montantAttendu: expected,
             detail: recalcul.detail,
@@ -1405,7 +1405,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
 
 
 // =====================================================
-// ðŸ” VÃ‰RIFIER ET RÃ‰UTILISER LE PAYMENTINTENT EXISTANT
+// 🔐 VÉRIFIER ET RÉUTILISER LE PAYMENTINTENT EXISTANT
 // =====================================================
 
 if (commande.stripePaymentIntentId) {
@@ -1413,7 +1413,7 @@ if (commande.stripePaymentIntentId) {
     commande.stripePaymentIntentId
   );
 
-  // VÃ©rifier l'identitÃ© de la commande et du client
+  // Vérifier l'identité de la commande et du client
   if (
     ancienIntent.metadata?.uid !== req.uid ||
     ancienIntent.metadata?.commandeId !== commandeRef.id ||
@@ -1421,12 +1421,12 @@ if (commande.stripePaymentIntentId) {
   ) {
     return res.status(409).json({
       error: 'PAYMENT_INTENT_INCOHERENT',
-      message: 'Le paiement associÃ© Ã  cette commande doit Ãªtre vÃ©rifiÃ©.'
+      message: 'Le paiement associé à cette commande doit être vérifié.'
     });
   }
 
-  // Un paiement rÃ©ussi ne doit jamais Ãªtre remplacÃ©
-  // VÃ©rifier le lien entre le PaymentIntent et la tentative Firestore
+  // Un paiement réussi ne doit jamais être remplacé
+  // Vérifier le lien entre le PaymentIntent et la tentative Firestore
   const tentativePaiement = commande.paymentCreationAttempt || null;
   const attemptIdStripe = String(ancienIntent.metadata?.attemptId || '');
   const attemptIdFirestore = String(tentativePaiement?.attemptId || '');
@@ -1442,25 +1442,25 @@ if (commande.stripePaymentIntentId) {
     ) {
       return res.status(409).json({
         error: 'PAYMENT_INTENT_TENTATIVE_INCOHERENTE',
-        message: 'Le paiement prÃ©cÃ©dent doit Ãªtre vÃ©rifiÃ© avant de recommencer.'
+        message: 'Le paiement précédent doit être vérifié avant de recommencer.'
       });
     }
   } else if (tentativePaiement || commande.paymentCreationLock) {
-    // Refuser un ancien PaymentIntent mÃ©langÃ© avec le nouveau systÃ¨me
+    // Refuser un ancien PaymentIntent mélangé avec le nouveau système
     return res.status(409).json({
       error: 'PAYMENT_INTENT_TENTATIVE_INCOHERENTE',
-      message: 'Le paiement prÃ©cÃ©dent doit Ãªtre vÃ©rifiÃ© avant de recommencer.'
+      message: 'Le paiement précédent doit être vérifié avant de recommencer.'
     });
   }
   if (ancienIntent.status === 'succeeded') {
     return res.status(409).json({
       error: 'COMMANDE_DEJA_PAYEE',
-      message: 'Cette commande a dÃ©jÃ  Ã©tÃ© payÃ©e.',
+      message: 'Cette commande a déjà été payée.',
       paymentIntentId: ancienIntent.id
     });
   }
 
-  // Un paiement en cours ne doit jamais Ãªtre remplacÃ©
+  // Un paiement en cours ne doit jamais être remplacé
   if (ancienIntent.status === 'processing') {
     return res.status(409).json({
       error: 'PAIEMENT_EN_COURS',
@@ -1468,18 +1468,18 @@ if (commande.stripePaymentIntentId) {
     });
   }
 
-  // Si le montant a changÃ©, vÃ©rifier si l'ancien paiement
-  // peut Ãªtre annulÃ© sans risque.
+  // Si le montant a changé, vérifier si l'ancien paiement
+  // peut être annulé sans risque.
   if (ancienIntent.amount !== recalcul.montantCents) {
 
     // Annulation automatique uniquement si :
     // - le paiement attend un moyen de paiement ;
-    // - aucun moyen de paiement n'est associÃ©.
+    // - aucun moyen de paiement n'est associé.
     if (
       ancienIntent.status === 'requires_payment_method' &&
       !ancienIntent.payment_method
     ) {
-      console.log('â™»ï¸ Ancien PaymentIntent incomplet Ã  remplacer:', {
+      console.log('♻️ Ancien PaymentIntent incomplet à remplacer:', {
         paymentIntentId: ancienIntent.id,
         ancienMontant: ancienIntent.amount,
         nouveauMontant: recalcul.montantCents
@@ -1487,22 +1487,22 @@ if (commande.stripePaymentIntentId) {
 
       await stripe.paymentIntents.cancel(ancienIntent.id);
 
-      console.log('âœ… Ancien PaymentIntent annulÃ©:', ancienIntent.id);
+      console.log('✅ Ancien PaymentIntent annulé:', ancienIntent.id);
     } else {
       return res.status(409).json({
         error: 'MONTANT_PAYMENT_INTENT_MODIFIE',
-        message: 'Le paiement prÃ©cÃ©dent doit Ãªtre vÃ©rifiÃ© avant de modifier son montant.'
+        message: 'Le paiement précédent doit être vérifié avant de modifier son montant.'
       });
     }
   } else {
 
-    // MÃªme montant : rÃ©utiliser le paiement existant
+    // Même montant : réutiliser le paiement existant
     if (
       ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(
         ancienIntent.status
       )
     ) {
-      console.log('â™»ï¸ RÃ©utilisation du PaymentIntent existant:', {
+      console.log('♻️ Réutilisation du PaymentIntent existant:', {
         commandeId: commandeRef.id,
         paymentIntentId: ancienIntent.id,
         status: ancienIntent.status
@@ -1515,11 +1515,11 @@ if (commande.stripePaymentIntentId) {
       });
     }
 
-    // Un paiement annulÃ© peut Ãªtre remplacÃ©
+    // Un paiement annulé peut être remplacé
     if (ancienIntent.status !== 'canceled') {
       return res.status(409).json({
         error: 'PAYMENT_INTENT_NON_REUTILISABLE',
-        message: 'Le paiement prÃ©cÃ©dent doit Ãªtre vÃ©rifiÃ© avant de recommencer.'
+        message: 'Le paiement précédent doit être vérifié avant de recommencer.'
       });
     }
   }
@@ -1529,14 +1529,14 @@ if (commande.stripePaymentIntentId) {
       const attemptId = crypto.randomUUID();
       const idempotencyKey = `missodora-${attemptId}`;
 
-      console.log('ðŸ” RÃ©servation du paiement:', {
+      console.log('🔐 Réservation du paiement:', {
         uid: req.uid,
         commandeId: commandeRef.id,
         attemptId,
         montantCents: recalcul.montantCents
       });
 
-      // 1. RÃ©server la commande AVANT tout appel Ã  Stripe.
+      // 1. Réserver la commande AVANT tout appel à Stripe.
       const reservation = await db.runTransaction(async (transaction) => {
         const currentSnap = await transaction.get(commandeRef);
 
@@ -1565,11 +1565,11 @@ if (commande.stripePaymentIntentId) {
             ok: false,
             status: 409,
             error: 'COMMANDE_NON_PAYABLE',
-            message: 'Cette commande ne peut plus Ãªtre payÃ©e.'
+            message: 'Cette commande ne peut plus être payée.'
           };
         }
 
-        // VÃ©rifier qu'aucun autre paiement n'a Ã©tÃ© rÃ©servÃ©.
+        // Vérifier qu'aucun autre paiement n'a été réservé.
         const lock = current.paymentCreationLock || {};
         const expiration = lock.expiresAt;
 
@@ -1588,25 +1588,25 @@ if (commande.stripePaymentIntentId) {
             ok: false,
             status: 409,
             error: 'PAIEMENT_DEJA_EN_PREPARATION',
-            message: 'Un paiement est dÃ©jÃ  en cours de prÃ©paration.'
+            message: 'Un paiement est déjà en cours de préparation.'
           };
         }
 
         const previousAttempt = current.paymentCreationAttempt || {};
         const previousStatus = String(previousAttempt.status || '');
 
-        // Ne jamais relancer aveuglÃ©ment une tentative incertaine.
+        // Ne jamais relancer aveuglément une tentative incertaine.
         if (['creating', 'uncertain', 'succeeded'].includes(previousStatus)) {
           return {
             ok: false,
             status: 409,
             error: 'TENTATIVE_PAIEMENT_A_VERIFIER',
-            message: 'Une tentative de paiement prÃ©cÃ©dente doit Ãªtre vÃ©rifiÃ©e.'
+            message: 'Une tentative de paiement précédente doit être vérifiée.'
           };
         }
 
-        // Une tentative crÃ©Ã©e ne peut Ãªtre remplacÃ©e que si son ancien
-        // PaymentIntent a Ã©tÃ© vÃ©rifiÃ© et annulÃ© par le contrÃ´le prÃ©cÃ©dent.
+        // Une tentative créée ne peut être remplacée que si son ancien
+        // PaymentIntent a été vérifié et annulé par le contrôle précédent.
         if (
           previousStatus === 'created' &&
           (
@@ -1619,11 +1619,11 @@ if (commande.stripePaymentIntentId) {
             ok: false,
             status: 409,
             error: 'ANCIEN_PAIEMENT_A_VERIFIER',
-            message: 'Le paiement prÃ©cÃ©dent doit Ãªtre vÃ©rifiÃ©.'
+            message: 'Le paiement précédent doit être vérifié.'
           };
         }
 
-        // VÃ©rifier que la commande n'a pas changÃ© depuis le recalcul.
+        // Vérifier que la commande n'a pas changé depuis le recalcul.
         const articlesIdentiques =
           JSON.stringify(current.articles || []) ===
           JSON.stringify(commande.articles || []);
@@ -1642,11 +1642,11 @@ if (commande.stripePaymentIntentId) {
             ok: false,
             status: 409,
             error: 'COMMANDE_MODIFIEE',
-            message: 'La commande a changÃ©. Veuillez actualiser avant de payer.'
+            message: 'La commande a changé. Veuillez actualiser avant de payer.'
           };
         }
 
-        // VÃ©rifier que le PaymentIntent n'a pas changÃ© entre-temps.
+        // Vérifier que le PaymentIntent n'a pas changé entre-temps.
         if (
           String(current.stripePaymentIntentId || '') !==
           String(commande.stripePaymentIntentId || '')
@@ -1655,7 +1655,7 @@ if (commande.stripePaymentIntentId) {
             ok: false,
             status: 409,
             error: 'PAIEMENT_MODIFIE',
-            message: 'Le paiement de cette commande a changÃ©. Veuillez rÃ©essayer.'
+            message: 'Le paiement de cette commande a changé. Veuillez réessayer.'
           };
         }
 
@@ -1693,7 +1693,7 @@ if (commande.stripePaymentIntentId) {
         });
       }
 
-      // 2. La rÃ©servation est enregistrÃ©e : on peut appeler Stripe.
+      // 2. La réservation est enregistrée : on peut appeler Stripe.
       let paymentIntent;
 
       try {
@@ -1711,8 +1711,8 @@ if (commande.stripePaymentIntentId) {
           idempotencyKey
         });
       } catch (stripeError) {
-        // En cas d'erreur, on considÃ¨re le rÃ©sultat comme incertain :
-        // Stripe peut avoir reÃ§u la demande malgrÃ© une rÃ©ponse perdue.
+        // En cas d'erreur, on considère le résultat comme incertain :
+        // Stripe peut avoir reçu la demande malgré une réponse perdue.
         try {
           await db.runTransaction(async (transaction) => {
             const snap = await transaction.get(commandeRef);
@@ -1752,8 +1752,8 @@ if (commande.stripePaymentIntentId) {
         throw stripeError;
       }
 
-      // 3. Enregistrer le PaymentIntent sans Ã©craser un webhook
-      // qui aurait dÃ©jÃ  confirmÃ© le paiement.
+      // 3. Enregistrer le PaymentIntent sans écraser un webhook
+      // qui aurait déjà confirmé le paiement.
       const finalisation = await db.runTransaction(async (transaction) => {
         const snap = await transaction.get(commandeRef);
 
@@ -1775,7 +1775,7 @@ if (commande.stripePaymentIntentId) {
   return { ok: true, alreadyPaid: true };
 }
 
-if (latest.statut === 'payÃ©e') {
+if (latest.statut === 'payée') {
   return { ok: false };
 }
 
@@ -1803,18 +1803,18 @@ if (latest.statut === 'payÃ©e') {
 
       if (!finalisation.ok) {
         console.error(
-          'PaymentIntent crÃ©Ã© mais enregistrement Firestore non confirmÃ©:',
+          'PaymentIntent créé mais enregistrement Firestore non confirmé:',
           paymentIntent.id,
           attemptId
         );
 
         return res.status(409).json({
           error: 'PAYMENT_INTENT_CREATED_BUT_NOT_SAVED',
-          message: 'Le paiement doit Ãªtre vÃ©rifiÃ© avant toute nouvelle tentative.'
+          message: 'Le paiement doit être vérifié avant toute nouvelle tentative.'
         });
       }
 
-      console.log('âœ… PaymentIntent enregistrÃ©:', {
+      console.log('✅ PaymentIntent enregistré:', {
         commandeId: commandeRef.id,
         paymentIntentId: paymentIntent.id,
         attemptId,
@@ -1834,17 +1834,17 @@ if (latest.statut === 'payÃ©e') {
 
 
   } catch (error) {
-    console.error('âŒ Erreur crÃ©ation PaymentIntent:', error);
+    console.error('❌ Erreur création PaymentIntent:', error);
 
     return res.status(500).json({
-      error: 'Impossible de crÃ©er le paiement'
+      error: 'Impossible de créer le paiement'
     });
   }
 });
 
 
 // =====================================================
-// ðŸ’³ TEST STRIPE
+// 💳 TEST STRIPE
 // =====================================================
 
 app.get('/test-stripe', requireAdmin, async (req, res) => {
@@ -1852,7 +1852,7 @@ app.get('/test-stripe', requireAdmin, async (req, res) => {
     if (!stripe) {
       return res.status(500).json({
         status: 'ERROR',
-        error: 'Stripe non configurÃ©'
+        error: 'Stripe non configuré'
       });
     }
 
@@ -1873,17 +1873,17 @@ app.get('/test-stripe', requireAdmin, async (req, res) => {
 });
 
 // =====================================================
-// ðŸ‘‘ ESPACE ADMINISTRATEUR
+// 👑 ESPACE ADMINISTRATEUR
 // =====================================================
 
 
-// ðŸ“‹ LISTE DES UTILISATEURS
+// 📋 LISTE DES UTILISATEURS
 app.get('/admin/users', requireAdmin, async (req, res) => {
   try {
-    // VÃ©rifier Firestore avant de rÃ©cupÃ©rer les utilisateurs
+    // Vérifier Firestore avant de récupérer les utilisateurs
     if (!db) {
       return res.status(503).json({
-        error: 'Base de donnÃ©es Firestore indisponible'
+        error: 'Base de données Firestore indisponible'
       });
     }
 
@@ -1891,7 +1891,7 @@ app.get('/admin/users', requireAdmin, async (req, res) => {
 
     const result = await adminAuth.listUsers(1000, pageToken);
 
-    // RÃ©cupÃ©rer Ã©galement les profils Firestore
+    // Récupérer également les profils Firestore
     const users = await Promise.all(
       result.users.map(async (user) => {
         let profileData = {};
@@ -1929,10 +1929,10 @@ app.get('/admin/users', requireAdmin, async (req, res) => {
           displayName: user.displayName || null,
           disabled: user.disabled,
 
-          // VÃ©rification de connexion Firebase
+          // Vérification de connexion Firebase
           emailVerified: user.emailVerified,
 
-          // VÃ©rification de l'adresse de contact par Brevo
+          // Vérification de l'adresse de contact par Brevo
           emailContactVerified:
             profileData.emailContactVerified === true &&
             contactEmail !== '' &&
@@ -1961,13 +1961,13 @@ app.get('/admin/users', requireAdmin, async (req, res) => {
     console.error('Erreur liste utilisateurs:', error);
 
     return res.status(500).json({
-      error: 'Impossible de rÃ©cupÃ©rer les utilisateurs'
+      error: 'Impossible de récupérer les utilisateurs'
     });
   }
 });
 
 
-// ðŸ”’ BLOQUER UN COMPTE CLIENT
+// 🔒 BLOQUER UN COMPTE CLIENT
 app.post('/admin/users/:uid/block', requireAdmin, async (req, res) => {
   try {
     const uid = req.params.uid;
@@ -1995,11 +1995,11 @@ app.post('/admin/users/:uid/block', requireAdmin, async (req, res) => {
 
     await adminAuth.revokeRefreshTokens(uid);
 
-    console.log('ðŸ”’ Compte client bloquÃ©:', uid);
+    console.log('🔒 Compte client bloqué:', uid);
 
     return res.json({
       success: true,
-      message: 'Compte bloquÃ© avec succÃ¨s',
+      message: 'Compte bloqué avec succès',
       uid
     });
 
@@ -2014,7 +2014,7 @@ app.post('/admin/users/:uid/block', requireAdmin, async (req, res) => {
   }
 });
 
-// ðŸ”“ DÃ‰BLOQUER UN COMPTE CLIENT
+// 🔓 DÉBLOQUER UN COMPTE CLIENT
 app.post('/admin/users/:uid/unblock', requireAdmin, async (req, res) => {
   try {
     const uid = req.params.uid;
@@ -2040,27 +2040,27 @@ app.post('/admin/users/:uid/unblock', requireAdmin, async (req, res) => {
       disabled: false
     });
 
-    console.log('ðŸ”“ Compte client dÃ©bloquÃ©:', uid);
+    console.log('🔓 Compte client débloqué:', uid);
 
     return res.json({
       success: true,
-      message: 'Compte dÃ©bloquÃ© avec succÃ¨s',
+      message: 'Compte débloqué avec succès',
       uid
     });
 
   } catch (error) {
-    console.error('Erreur dÃ©blocage utilisateur:', error);
+    console.error('Erreur déblocage utilisateur:', error);
 
     return res.status(
       error.code === 'auth/user-not-found' ? 404 : 500
     ).json({
-      error: 'Impossible de dÃ©bloquer ce compte'
+      error: 'Impossible de débloquer ce compte'
     });
   }
 });
 
 // =====================================================
-// ðŸ“¦ LISTE DE TOUTES LES COMMANDES (ADMIN)
+// 📦 LISTE DE TOUTES LES COMMANDES (ADMIN)
 // =====================================================
 
 app.get('/admin/orders', requireAdmin, async (req, res) => {
@@ -2140,12 +2140,12 @@ await Promise.all(
     });
   } catch (error) {
     console.error('Erreur liste commandes admin:', error);
-    return res.status(500).json({ error: 'Impossible de rÃ©cupÃ©rer les commandes' });
+    return res.status(500).json({ error: 'Impossible de récupérer les commandes' });
   }
 });
 
 // =====================================================
-// ðŸ“¦ DÃ‰TAIL D'UNE COMMANDE (ADMIN)
+// 📦 DÉTAIL D'UNE COMMANDE (ADMIN)
 // =====================================================
 
 app.get('/admin/orders/:id', requireAdmin, async (req, res) => {
@@ -2189,13 +2189,13 @@ app.get('/admin/orders/:id', requireAdmin, async (req, res) => {
       }
     });
   } catch (error) {
-    console.error('Erreur dÃ©tail commande admin:', error);
+    console.error('Erreur détail commande admin:', error);
     return res.status(500).json({ error: 'Impossible de charger la commande' });
   }
 });
 
 // =====================================================
-// â¤ï¸ SANTÃ‰ DU SERVEUR
+// ❤️ SANTÉ DU SERVEUR
 // =====================================================
 
 app.get('/health', (req, res) => {
@@ -2205,7 +2205,7 @@ app.get('/health', (req, res) => {
     stripe: !!stripe,
     firebaseAdmin: !!adminAuth,
     port: PORT,
-    environment: isIsolatedTest ? 'TEST ISOLÃ‰' : 'PRODUCTION',
+    environment: isIsolatedTest ? 'TEST ISOLÉ' : 'PRODUCTION',
     routes: [
       '/health',
       '/test-stripe',
@@ -2222,13 +2222,13 @@ app.get('/health', (req, res) => {
 });
 
 // =====================================================
-// ðŸ  ACCUEIL SERVEUR
+// 🏠 ACCUEIL SERVEUR
 // =====================================================
 
 app.get('/', (req, res) => {
   res.json({
     message: 'Serveur MissOdora - Render',
-    environment: isIsolatedTest ? 'TEST ISOLÃ‰' : 'PRODUCTION',
+    environment: isIsolatedTest ? 'TEST ISOLÉ' : 'PRODUCTION',
     endpoints: [
       '/health',
       '/test-stripe',
@@ -2245,21 +2245,21 @@ app.get('/', (req, res) => {
 });
 
 // =====================================================
-// ðŸš€ DÃ‰MARRAGE RENDER
+// 🚀 DÉMARRAGE RENDER
 // =====================================================
 
 app.listen(PORT, '0.0.0.0', () => {
-  console.log(`ðŸš€ Server running on port ${PORT}`);
+  console.log(`🚀 Server running on port ${PORT}`);
 
   console.log(
-    'ðŸ“ URL Render: https://missodora-backend-server.onrender.com'
+    '📍 URL Render: https://missodora-backend-server.onrender.com'
   );
 
   console.log(
-    'ðŸ“ Health Check: https://missodora-backend-server.onrender.com/health'
+    '📍 Health Check: https://missodora-backend-server.onrender.com/health'
   );
 
-  console.log('ðŸ“‹ Routes disponibles :');
+  console.log('📋 Routes disponibles :');
   console.log('   POST /verify-promo');
   console.log('   POST /create-payment-intent');
   console.log('   GET  /health');
@@ -2270,4 +2270,4 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log('   POST /admin/users/:uid/unblock');
 });
 
-console.log('âœ… Serveur Render dÃ©marrÃ© avec succÃ¨s');
+console.log('✅ Serveur Render démarré avec succès');
