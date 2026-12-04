@@ -230,15 +230,33 @@ function creerServiceFactures({
       throw new Error('Google Drive désactivé dans les tests.');
     }
 
-    const auth = new google.auth.GoogleAuth({
-      keyFile: firebaseKeyPath,
-      scopes: ['https://www.googleapis.com/auth/drive'],
-    });
+    // Authentification OAuth utilisateur (missodora9@gmail.com) : un compte de
+    // service ne peut pas posséder de fichiers Drive (pas de quota de stockage).
+    const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID;
+    const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+    const refreshToken = process.env.GOOGLE_OAUTH_REFRESH_TOKEN;
 
-    return google.drive({
-      version: 'v3',
-      auth: await auth.getClient(),
-    });
+    if (!clientId || !clientSecret || !refreshToken) {
+      throw new Error(
+        'Identifiants OAuth Google Drive manquants (GOOGLE_OAUTH_CLIENT_ID / GOOGLE_OAUTH_CLIENT_SECRET / GOOGLE_OAUTH_REFRESH_TOKEN).'
+      );
+    }
+
+    const oauth2 = new google.auth.OAuth2(clientId, clientSecret);
+    oauth2.setCredentials({ refresh_token: refreshToken });
+
+    return google.drive({ version: 'v3', auth: oauth2 });
+  }
+
+  async function obtenirDriveMemoise() {
+    if (!drivePromise) {
+      drivePromise = obtenirDrive().catch(erreur => {
+        // Ne pas mémoriser un échec : autoriser une nouvelle tentative ultérieure.
+        drivePromise = null;
+        throw erreur;
+      });
+    }
+    return drivePromise;
   }
 
   async function chercherFichier(drive, dossierId, commandeId) {
@@ -356,11 +374,7 @@ function creerServiceFactures({
     }
 
     try {
-      if (!drivePromise) {
-        drivePromise = obtenirDrive();
-      }
-
-      const drive = await drivePromise;
+      const drive = await obtenirDriveMemoise();
 
       let fichier = await chercherFichier(
         drive,
@@ -442,11 +456,7 @@ function creerServiceFactures({
       return false;
     }
 
-    if (!drivePromise) {
-      drivePromise = obtenirDrive();
-    }
-
-    const drive = await drivePromise;
+    const drive = await obtenirDriveMemoise();
 
     const resultat = await drive.files.get(
       {
