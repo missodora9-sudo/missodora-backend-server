@@ -25,6 +25,7 @@ function texte(value, fallback = '-') {
   return result || fallback;
 }
 
+
 function genererPDF({
   numeroFacture,
   commandeId,
@@ -34,7 +35,12 @@ function genererPDF({
   montantCents,
 }) {
   return new Promise((resolve, reject) => {
-    const doc = new PDFDocument({ size: 'A4', margin: 42 });
+    const doc = new PDFDocument({
+      size: 'A4',
+      margin: 42,
+      bufferPages: true,
+    });
+
     const morceaux = [];
 
     doc.on('data', morceau => morceaux.push(morceau));
@@ -43,53 +49,123 @@ function genererPDF({
 
     const bleu = '#0c2461';
     const or = '#c9a227';
+    const fond = '#f7f8fb';
+    const textePrincipal = '#303746';
+    const gris = '#697386';
+    const largeur = 511;
+
     const client = commande.clientSnapshot || {};
     const adresse = commande.adresseLivraison || {};
     const date = new Date().toLocaleDateString('fr-FR');
 
-    // En-tête vendeur
-    doc.fillColor(bleu).font('Helvetica-Bold').fontSize(25)
-      .text('MissOdora', 42, 42);
+    const logoPath = require('path').join(__dirname, 'MissOdoraLogo.png');
 
-    doc.fillColor(or).font('Helvetica').fontSize(9)
-      .text('PARFUMERIE & ART DE VIVRE', 44, 71);
+    // --------------------------------------------------
+    // EN-TÊTE
+    // --------------------------------------------------
 
-    doc.fillColor('#333333').font('Helvetica').fontSize(8)
-      .text(SELLER.name, 330, 42, { width: 220, align: 'right' })
-      .text(SELLER.address, 330, 55, { width: 220, align: 'right' })
-      .text(`SIREN : ${SELLER.siren}`, 330, 68, { width: 220, align: 'right' })
-      .text(SELLER.phone, 330, 81, { width: 220, align: 'right' })
-      .text(SELLER.email, 330, 94, { width: 220, align: 'right' });
+    try {
+      doc.image(logoPath, 42, 32, {
+        fit: [115, 75],
+        align: 'left',
+        valign: 'center',
+      });
+    } catch (error) {
+      doc.fillColor(bleu)
+        .font('Helvetica-Bold')
+        .fontSize(25)
+        .text('MissOdora', 42, 48);
+    }
 
-    doc.moveTo(42, 122).lineTo(553, 122)
-      .lineWidth(1.5).strokeColor(or).stroke();
+    doc.fillColor(textePrincipal)
+      .font('Helvetica-Bold')
+      .fontSize(8)
+      .text(SELLER.name, 285, 39, {
+        width: 268,
+        align: 'right',
+      });
 
-    // Numéro et date de facture
-    doc.fillColor(bleu).font('Helvetica-Bold').fontSize(23)
-      .text('FACTURE', 42, 140);
+    doc.font('Helvetica')
+      .fontSize(8)
+      .fillColor(gris)
+      .text(SELLER.address, 285, 54, {
+        width: 268,
+        align: 'right',
+      })
+      .text(`SIREN : ${SELLER.siren}`, 285, 67, {
+        width: 268,
+        align: 'right',
+      })
+      .text(SELLER.phone, 285, 80, {
+        width: 268,
+        align: 'right',
+      })
+      .text(SELLER.email, 285, 93, {
+        width: 268,
+        align: 'right',
+      });
 
-    doc.fillColor('#333333').font('Helvetica-Bold').fontSize(10)
-      .text(`N° ${numeroFacture}`, 42, 174);
+    doc.moveTo(42, 122)
+      .lineTo(553, 122)
+      .lineWidth(2)
+      .strokeColor(or)
+      .stroke();
 
-    doc.font('Helvetica').fontSize(9)
-      .text(`Date : ${date}`, 42, 190)
-      .text(`Commande : ${commandeId}`, 42, 204);
+    // --------------------------------------------------
+    // TITRE ET INFORMATIONS FACTURE
+    // --------------------------------------------------
 
-    // Coordonnées du client
-    doc.roundedRect(320, 140, 233, 92, 6)
-      .fillAndStroke('#f3f5f9', '#dce1ea');
+    doc.fillColor(bleu)
+      .font('Helvetica-Bold')
+      .fontSize(27)
+      .text('FACTURE', 42, 145);
 
-    doc.fillColor(bleu).font('Helvetica-Bold').fontSize(10)
-      .text('FACTURÉ À', 334, 153);
+    doc.fillColor(or)
+      .font('Helvetica-Bold')
+      .fontSize(9)
+      .text(`N° ${numeroFacture}`, 44, 184);
+
+    doc.fillColor(gris)
+      .font('Helvetica')
+      .fontSize(9)
+      .text(`Date d'émission : ${date}`, 44, 203)
+      .text(`Référence commande : ${commandeId}`, 44, 219);
+
+    // --------------------------------------------------
+    // ENCADRÉ CLIENT
+    // --------------------------------------------------
+
+    doc.roundedRect(310, 145, 243, 112, 8)
+      .fillAndStroke(fond, '#e1e5ed');
+
+    doc.fillColor(or)
+      .font('Helvetica-Bold')
+      .fontSize(9)
+      .text('FACTURÉ À', 326, 160);
 
     const nomClient =
       `${texte(client.prenom, '')} ${texte(client.nom, '')}`.trim() || 'Client';
 
-    doc.fillColor('#333333').font('Helvetica').fontSize(9)
-      .text(nomClient, 334, 171, { width: 205 })
-      .text(texte(adresse.adresse || adresse.address || adresse.rue), 334, 185, {
-        width: 205,
-      });
+    doc.fillColor(textePrincipal)
+      .font('Helvetica-Bold')
+      .fontSize(10)
+      .text(nomClient, 326, 180, { width: 211 });
+
+    doc.font('Helvetica')
+      .fontSize(8.5)
+      .fillColor(gris);
+
+    let adresseY = 198;
+
+    const adresseClient = texte(
+      adresse.adresse || adresse.address || adresse.rue,
+      ''
+    );
+
+    if (adresseClient) {
+      doc.text(adresseClient, 326, adresseY, { width: 211 });
+      adresseY += 15;
+    }
 
     const ville = [
       adresse.codePostal || adresse.postalCode,
@@ -97,64 +173,126 @@ function genererPDF({
     ].filter(Boolean).join(' ');
 
     if (ville) {
-      doc.text(ville, 334, 198, { width: 205 });
+      doc.text(ville, 326, adresseY, { width: 211 });
+      adresseY += 15;
     }
 
-    doc.text(texte(client.email), 334, 212, { width: 205 });
+    doc.text(texte(client.email), 326, adresseY, {
+      width: 211,
+    });
 
-    // Tableau des articles
-    let y = 260;
+    // --------------------------------------------------
+    // TABLEAU DES ARTICLES
+    // --------------------------------------------------
 
-    doc.rect(42, y, 511, 25).fill(bleu);
-    doc.fillColor('#ffffff').font('Helvetica-Bold').fontSize(8)
-      .text('DÉSIGNATION', 50, y + 8, { width: 220 })
-      .text('QTÉ', 330, y + 8, { width: 35, align: 'right' })
-      .text('PRIX UNIT.', 375, y + 8, { width: 75, align: 'right' })
-      .text('TOTAL', 460, y + 8, { width: 83, align: 'right' });
+    let y = 292;
 
-    y += 25;
+    function dessinerEnteteTableau() {
+      doc.roundedRect(42, y, largeur, 31, 5)
+        .fill(bleu);
 
-    for (const article of detail) {
-      const designation =
-        `${texte(article.nom)}${article.contenance ? ` - ${article.contenance}` : ''}` +
-        `${article.source === 'flash' ? ' (vente flash)' : ''}`;
-
-      const hauteur = Math.max(
-        25,
-        doc.heightOfString(designation, { width: 260 }) + 12
-      );
-
-      if (y + hauteur > 700) {
-        doc.addPage();
-        y = 50;
-      }
-
-      doc.moveTo(42, y + hauteur).lineTo(553, y + hauteur)
-        .lineWidth(0.5).strokeColor('#e3e6ec').stroke();
-
-      doc.fillColor('#333333').font('Helvetica').fontSize(8)
-        .text(designation, 50, y + 8, { width: 260 })
-        .text(String(article.quantite || 1), 330, y + 8, {
+      doc.fillColor('#ffffff')
+        .font('Helvetica-Bold')
+        .fontSize(8)
+        .text('DÉSIGNATION', 53, y + 11, { width: 235 })
+        .text('QTÉ', 300, y + 11, {
           width: 35,
           align: 'right',
         })
-        .text(euros(Math.round(Number(article.prixUnitaire || 0) * 100)), 375, y + 8, {
-          width: 75,
+        .text('PRIX UNIT.', 350, y + 11, {
+          width: 85,
           align: 'right',
         })
-        .text(euros(article.sousTotalCents), 460, y + 8, {
-          width: 83,
+        .text('TOTAL', 450, y + 11, {
+          width: 93,
+          align: 'right',
+        });
+
+      y += 31;
+    }
+
+    function nouvellePageArticles() {
+      doc.addPage();
+      y = 55;
+      dessinerEnteteTableau();
+    }
+
+    dessinerEnteteTableau();
+
+    for (const article of detail) {
+      const designation =
+        `${texte(article.nom)}` +
+        `${article.contenance ? ` - ${article.contenance}` : ''}` +
+        `${article.source === 'flash' ? ' (vente flash)' : ''}`;
+
+      doc.font('Helvetica').fontSize(8.5);
+
+      const hauteurTexte = doc.heightOfString(designation, {
+        width: 235,
+        lineGap: 3,
+      });
+
+      const hauteur = Math.max(39, hauteurTexte + 18);
+
+      if (y + hauteur > 710) {
+        nouvellePageArticles();
+      }
+
+      if (Math.floor(y / hauteur) % 2 === 0) {
+        doc.rect(42, y, largeur, hauteur)
+          .fill('#fafbfc');
+      }
+
+      doc.moveTo(42, y + hauteur)
+        .lineTo(553, y + hauteur)
+        .lineWidth(0.5)
+        .strokeColor('#e5e8ef')
+        .stroke();
+
+      const texteY = y + Math.max(9, (hauteur - hauteurTexte) / 2);
+
+      doc.fillColor(textePrincipal)
+        .font('Helvetica')
+        .fontSize(8.5)
+        .text(designation, 53, texteY, {
+          width: 235,
+          lineGap: 3,
+        });
+
+      doc.font('Helvetica')
+        .fontSize(8.5)
+        .text(String(article.quantite || 1), 300, y + 13, {
+          width: 35,
+          align: 'right',
+        })
+        .text(
+          euros(Math.round(Number(article.prixUnitaire || 0) * 100)),
+          350,
+          y + 13,
+          { width: 85, align: 'right' }
+        )
+        .text(euros(article.sousTotalCents), 450, y + 13, {
+          width: 93,
           align: 'right',
         });
 
       y += hauteur;
     }
 
-    // Totaux
-    y += 18;
+    // --------------------------------------------------
+    // TOTAUX
+    // --------------------------------------------------
+
+    y += 25;
+
+    if (y + 145 > 720) {
+      doc.addPage();
+      y = 65;
+    }
 
     const totalArticles = detail.reduce(
-      (somme, article) => somme + Number(article.sousTotalCents || 0),
+      (somme, article) =>
+        somme + Number(article.sousTotalCents || 0),
       0
     );
 
@@ -163,57 +301,112 @@ function genererPDF({
       totalArticles - Number(montantCents || 0)
     );
 
-    function ligneTotal(libelle, montant, gras = false, couleur = '#333333') {
+    function ligneTotal(libelle, montant, gras = false, couleur = textePrincipal) {
       doc.fillColor(couleur)
         .font(gras ? 'Helvetica-Bold' : 'Helvetica')
-        .fontSize(gras ? 12 : 9);
+        .fontSize(gras ? 13 : 9.5);
 
-      doc.text(libelle, 330, y, { width: 125 });
-      doc.text(euros(montant), 455, y, {
-        width: 98,
+      doc.text(libelle, 315, y, { width: 130 });
+
+      doc.text(euros(montant), 445, y, {
+        width: 108,
         align: 'right',
       });
 
-      y += gras ? 22 : 17;
+      y += gras ? 28 : 22;
     }
 
-    ligneTotal('Total articles', totalArticles);
+    ligneTotal('Total des articles', totalArticles);
 
     if (Number(reduction) > 0 && montantReduction > 0) {
       ligneTotal(
         `Réduction (${Number(reduction)} %)`,
-        -montantReduction
+        -montantReduction,
+        false,
+        '#218653'
       );
     }
 
-    doc.moveTo(320, y - 5).lineTo(553, y - 5)
-      .lineWidth(1).strokeColor(or).stroke();
+    doc.moveTo(315, y - 7)
+      .lineTo(553, y - 7)
+      .lineWidth(1.5)
+      .strokeColor(or)
+      .stroke();
 
     ligneTotal('TOTAL À PAYER', montantCents, true, bleu);
 
-    y += 22;
+    // --------------------------------------------------
+    // MENTIONS LÉGALES ET REMERCIEMENTS
+    // --------------------------------------------------
 
-    doc.fillColor('#555555').font('Helvetica').fontSize(8)
-      .text(SELLER.vat, 42, y, {
-        width: 511,
+    y += 18;
+
+    if (y + 75 > 770) {
+      doc.addPage();
+      y = 100;
+    }
+
+    doc.roundedRect(42, y, largeur, 35, 5)
+      .fill(fond);
+
+    doc.fillColor(gris)
+      .font('Helvetica')
+      .fontSize(8)
+      .text(SELLER.vat, 52, y + 13, {
+        width: 491,
         align: 'center',
       });
 
-    y += 28;
+    y += 58;
 
-    doc.fillColor(or).font('Helvetica-Bold').fontSize(11)
+    doc.fillColor(bleu)
+      .font('Helvetica-Bold')
+      .fontSize(12)
       .text('Merci pour votre confiance !', 42, y, {
-        width: 511,
+        width: largeur,
         align: 'center',
       });
 
-    doc.fillColor('#777777').font('Helvetica').fontSize(7)
-      .text('Facture générée électroniquement par MissOdora.', 42, y + 18, {
-        width: 511,
+    doc.fillColor(gris)
+      .font('Helvetica')
+      .fontSize(8)
+      .text('MissOdora vous remercie pour votre commande.', 42, y + 20, {
+        width: largeur,
         align: 'center',
       });
 
-    doc.end();
+    
+    // --------------------------------------------------
+    // PIED DE PAGE ET NUMÉROTATION
+    // --------------------------------------------------
+
+    const pages = doc.bufferedPageRange();
+
+    for (let i = 0; i < pages.count; i++) {
+      doc.switchToPage(pages.start + i);
+
+      doc.moveTo(42, 765)
+        .lineTo(553, 765)
+        .lineWidth(0.7)
+        .strokeColor('#e0e4eb')
+        .stroke();
+
+      doc.fillColor(gris)
+        .font('Helvetica')
+        .fontSize(7)
+        .text('MissOdora - Facture générée électroniquement', 42, 778, {
+          width: 350,
+          lineBreak: false,
+        });
+
+      doc.text(`Page ${i + 1} / ${pages.count}`, 430, 778, {
+        width: 123,
+        align: 'right',
+        lineBreak: false,
+      });
+    }
+
+        doc.end();
   });
 }
 
