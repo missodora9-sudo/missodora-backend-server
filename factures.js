@@ -33,6 +33,7 @@ function genererPDF({
   detail,
   reduction,
   montantCents,
+  dateEmission,
 }) {
   return new Promise((resolve, reject) => {
     const doc = new PDFDocument({
@@ -56,7 +57,15 @@ function genererPDF({
 
     const client = commande.clientSnapshot || {};
     const adresse = commande.adresseLivraison || {};
-    const date = new Date().toLocaleDateString('fr-FR');
+    const dateValide =
+  dateEmission instanceof Date &&
+  !Number.isNaN(dateEmission.getTime())
+    ? dateEmission
+    : new Date();
+
+const date = dateValide.toLocaleDateString('fr-FR', {
+  timeZone: 'Europe/Paris',
+});
 
     const logoPath = require('path').join(__dirname, 'MissOdoraLogo.png');
 
@@ -415,8 +424,21 @@ function creerServiceFactures({
   FieldValue,
   firebaseKeyPath,
   isIsolatedTest = false,
+  storageAdapter = null,
 }) {
   let drivePromise = null;
+
+// Vérification du fournisseur de stockage facultatif.
+if (
+  storageAdapter !== null &&
+  (
+    typeof storageAdapter.create !== 'function' ||
+    typeof storageAdapter.download !== 'function' ||
+    typeof storageAdapter.delete !== 'function'
+  )
+) {
+  throw new Error('STORAGE_ADAPTER_INVALIDE');
+}
 
   async function obtenirDrive() {
     if (isIsolatedTest) {
@@ -452,15 +474,6 @@ function creerServiceFactures({
     return drivePromise;
   }
 
-  async function chercherFichier(drive, dossierId, commandeId) {
-    const resultat = await drive.files.list({
-      q: `'${dossierId}' in parents and trashed = false and appProperties has { key='missodoraOrderId' and value='${commandeId}' }`,
-      fields: 'files(id,name)',
-      pageSize: 10,
-    });
-
-    return resultat.data.files?.[0] || null;
-  }
 
   async function assurerFacture({
     commandeId,
@@ -487,13 +500,28 @@ function creerServiceFactures({
     if (commande.statut !== 'payée') {
       throw new Error('La commande doit être payée.');
     }
+	
+	if (
+  !Number.isSafeInteger(Number(montantCents)) ||
+  Number(montantCents) <= 0
+) {
+  throw new Error('MONTANT_FACTURE_INVALIDE');
+}
 
-    const annee = new Date().getFullYear();
-    const dossierId = process.env[`DRIVE_FOLDER_${annee}_ID`];
+        const datePaiement = commande.datePaiement?.toDate
+      ? commande.datePaiement.toDate()
+      : new Date(commande.datePaiement || Date.now());
 
-    if (!dossierId) {
-      throw new Error(`Dossier Google Drive ${annee} non configuré.`);
-    }
+    const annee = Number(
+  new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Europe/Paris',
+    year: 'numeric',
+  }).format(
+    Number.isNaN(datePaiement.getTime())
+      ? new Date()
+      : datePaiement
+  )
+);
 
     const factureRef = db.collection('factures').doc(String(commandeId));
     const verrou = crypto.randomUUID();
@@ -505,8 +533,17 @@ function creerServiceFactures({
         const facture = factureSnap.data();
 
         if (facture.status === 'ready' && facture.driveFileId) {
-          return;
-        }
+  const montantEnregistre = Number(facture.amountCents);
+
+  if (
+    !Number.isSafeInteger(montantEnregistre) ||
+    montantEnregistre !== Number(montantCents)
+  ) {
+    throw new Error('FACTURE_MONTANT_INCOHERENT');
+  }
+
+  return;
+}
 
         const finVerrou = facture.leaseUntil?.toDate
           ? facture.leaseUntil.toDate().getTime()
@@ -530,9 +567,19 @@ function creerServiceFactures({
       const compteurRef = db.collection('facturation').doc(`compteur_${annee}`);
       const compteurSnap = await transaction.get(compteurRef);
 
-      const numero = Number(
-        compteurSnap.exists ? compteurSnap.data().dernierNumero || 0 : 0
-      ) + 1;
+      const dernierNumero = compteurSnap.exists
+  ? Number(compteurSnap.data().dernierNumero ?? 0)
+  : 0;
+
+if (
+  !Number.isSafeInteger(dernierNumero) ||
+  dernierNumero < 0 ||
+  dernierNumero >= 999999
+) {
+  throw new Error('COMPTEUR_FACTURE_INVALIDE');
+}
+
+const numero = dernierNumero + 1;
 
       const numeroFacture =
         `FAC-${annee}-${String(numero).padStart(6, '0')}`;
@@ -559,80 +606,245 @@ function creerServiceFactures({
     const facture = factureSnap.data();
 
     if (facture.status === 'ready' && facture.driveFileId) {
-      return facture;
+  const montantEnregistre = Number(facture.amountCents);
+
+  if (
+    !Number.isSafeInteger(montantEnregistre) ||
+    montantEnregistre !== Number(montantCents)
+  ) {
+    throw new Error('FACTURE_MONTANT_INCOHERENT');
+  }
+
+  return facture;
+}
+
+if (facture.lockToken !== verrou) {
+  throw new Error('FACTURE_EN_COURS');
+}
+const numeroFactureValide = /^FAC-\d{4}-\d{6}$/.test(
+  String(facture.invoiceNumber || '')
+);
+
+if (!numeroFactureValide) {
+  throw new Error('NUMERO_FACTURE_INVALIDE');
+}
+
+let fichier = null;
+let fichierCreeParCetteTentative = null;
+let drive = null;
+
+try {
+		
+		const anneeEnregistree = Number(facture.year);
+
+    const correspondanceNumero = String(
+      facture.invoiceNumber || ''
+    ).match(/^FAC-(\d{4})-/);
+		
+		const anneeNumero = correspondanceNumero
+      ? Number(correspondanceNumero[1])
+      : null;
+
+    if (
+      Number.isInteger(anneeEnregistree) &&
+      anneeNumero !== null &&
+      anneeEnregistree !== anneeNumero
+    ) {
+      throw new Error('FACTURE_ANNEE_INCOHERENTE');
     }
 
-    if (facture.lockToken !== verrou) {
-      throw new Error('FACTURE_EN_COURS');
-    }
+    const anneeFacture =
+      Number.isInteger(anneeEnregistree) &&
+      anneeEnregistree >= 2000 &&
+      anneeEnregistree <= 9999
+        ? anneeEnregistree
+        : anneeNumero || annee;
 
-    try {
-      const drive = await obtenirDriveMemoise();
+    let dossierId = null;
 
-      let fichier = await chercherFichier(
-        drive,
-        dossierId,
-        String(commandeId)
-      );
+if (!storageAdapter) {
+  dossierId = process.env[`DRIVE_FOLDER_${anneeFacture}_ID`];
 
-      if (!fichier) {
-        const pdf = await genererPDF({
-          numeroFacture: facture.invoiceNumber,
-          commandeId: String(commandeId),
-          commande,
-          detail,
-          reduction,
-          montantCents,
-        });
+  if (!dossierId) {
+    throw new Error(
+      `Dossier Google Drive ${anneeFacture} non configuré.`
+    );
+  }
 
-        const resultat = await drive.files.create({
-          requestBody: {
-            name: `${facture.invoiceNumber}_${commandeId}.pdf`,
-            mimeType: 'application/pdf',
-            parents: [dossierId],
-            appProperties: {
-              missodoraOrderId: String(commandeId),
-            },
-          },
-          media: {
-            mimeType: 'application/pdf',
-            body: Readable.from(pdf),
-          },
-          fields: 'id,name',
-        });
+  drive = await obtenirDriveMemoise();
+}
 
-        fichier = resultat.data;
-      }
+ const dateEmission = new Date();     
+const pdf = await genererPDF({
+  numeroFacture: facture.invoiceNumber,
+  commandeId: String(commandeId),
+  commande,
+  detail,
+  reduction,
+  montantCents,
+  dateEmission,
+});
 
-      await factureRef.update({
-        status: 'ready',
-        driveFileId: fichier.id,
-        driveFileName: fichier.name,
-        amountCents: Number(montantCents),
-        reduction: Number(reduction || 0),
-        completedAt: new Date(),
-        updatedAt: new Date(),
-        leaseUntil: FieldValue.delete(),
-        lockToken: FieldValue.delete(),
-        lastError: FieldValue.delete(),
+// Chaque tentative possède son propre fichier.
+// Une ancienne génération ne peut donc pas écraser un PDF récent.
+const nomFichier =
+  `${facture.invoiceNumber}_${commandeId}_${verrou}.pdf`;
+
+
+  
+if (storageAdapter) {
+  // Création via le fournisseur de stockage externe.
+  const resultat = await storageAdapter.create({
+    fileName: nomFichier,
+    contentType: 'application/pdf',
+    data: pdf,
+    year: anneeFacture,
+    metadata: {
+      orderId: String(commandeId),
+      lockToken: verrou,
+    },
+  });
+
+  if (!resultat || !resultat.id) {
+    throw new Error('STORAGE_FICHIER_ID_MANQUANT');
+  }
+
+  fichier = {
+    id: resultat.id,
+    name: resultat.name || nomFichier,
+  };
+} else {
+  // Comportement Google Drive actuel.
+  const resultat = await drive.files.create({
+    requestBody: {
+      name: nomFichier,
+      mimeType: 'application/pdf',
+      parents: [dossierId],
+      appProperties: {
+        missodoraOrderId: String(commandeId),
+        missodoraLockToken: verrou,
+      },
+    },
+    media: {
+      mimeType: 'application/pdf',
+      body: Readable.from(pdf),
+    },
+    fields: 'id,name',
+  });
+
+  fichier = resultat.data;
+}
+
+fichierCreeParCetteTentative = fichier.id;
+
+
+
+            await db.runTransaction(async (transaction) => {
+        const factureActuelleSnap = await transaction.get(factureRef);
+
+        if (!factureActuelleSnap.exists) {
+          throw new Error('FACTURE_INTROUVABLE');
+        }
+
+        const factureActuelle = factureActuelleSnap.data();
+
+        if (
+          factureActuelle.lockToken !== verrou ||
+          factureActuelle.status !== 'generating'
+        ) {
+          throw new Error('VERROU_FACTURE_PERDU');
+        }
+
+        transaction.update(factureRef, {
+  status: 'ready',
+  driveFileId: fichier.id,
+  driveFileName: fichier.name,
+  storageProvider: storageAdapter ? 'gcs' : 'drive',
+  storageObjectName: storageAdapter ? fichier.id : FieldValue.delete(),
+  amountCents: Number(montantCents),
+  reduction: Number(reduction || 0),
+  issuedAt: dateEmission,
+  completedAt: new Date(),
+  updatedAt: new Date(),
+  leaseUntil: FieldValue.delete(),
+  lockToken: FieldValue.delete(),
+  lastError: FieldValue.delete(),
+});
       });
 
       return (await factureRef.get()).data();
 
-    } catch (error) {
-      await factureRef.update({
-        status: 'error',
-        lastError: String(error.message || error).slice(0, 500),
-        updatedAt: new Date(),
-        leaseUntil: FieldValue.delete(),
-        lockToken: FieldValue.delete(),
+
+        } catch (error) {
+            // Nettoyer uniquement le fichier créé par cette tentative,
+      // et seulement s'il n'est pas déjà référencé par une facture.
+      if (
+        fichierCreeParCetteTentative &&
+        (storageAdapter || drive)
+      ) {
+        try {
+          const factureVerifSnap = await factureRef.get();
+
+                    const factureVerifiee = factureVerifSnap.exists
+            ? factureVerifSnap.data()
+            : null;
+
+          const fichierDejaReference = factureVerifiee
+            ? storageAdapter
+              ? factureVerifiee.storageProvider === 'gcs' &&
+                factureVerifiee.storageObjectName ===
+                  fichierCreeParCetteTentative
+              : (factureVerifiee.storageProvider || 'drive') === 'drive' &&
+                factureVerifiee.driveFileId ===
+                  fichierCreeParCetteTentative
+            : false;
+
+          if (!fichierDejaReference) {
+            if (storageAdapter) {
+              await storageAdapter.delete(
+                fichierCreeParCetteTentative
+              );
+            } else {
+              await drive.files.delete({
+                fileId: fichierCreeParCetteTentative,
+              });
+            }
+          }
+        } catch (erreurNettoyage) {
+          // En cas de doute, conserver le fichier plutôt que
+          // risquer de supprimer une facture déjà enregistrée.
+        }
+      }
+
+      await db.runTransaction(async (transaction) => {
+        const factureActuelleSnap = await transaction.get(factureRef);
+
+        if (!factureActuelleSnap.exists) return;
+
+        const factureActuelle = factureActuelleSnap.data();
+
+        if (
+          factureActuelle.lockToken !== verrou ||
+          factureActuelle.status !== 'generating'
+        ) {
+          return;
+        }
+
+        transaction.update(factureRef, {
+          status: 'error',
+          lastError: String(error.message || error).slice(0, 500),
+          updatedAt: new Date(),
+          leaseUntil: FieldValue.delete(),
+          lockToken: FieldValue.delete(),
+        });
       }).catch(() => {});
 
       throw error;
     }
+
   }
 
-  async function telechargerFacture(commandeId, uid, res) {
+    async function telechargerFacture(commandeId, uid, res) {
     const factureSnap = await db.collection('factures')
       .doc(String(commandeId))
       .get();
@@ -649,17 +861,39 @@ function creerServiceFactures({
       return false;
     }
 
-    const drive = await obtenirDriveMemoise();
+    let flux;
 
-    const resultat = await drive.files.get(
-      {
-        fileId: facture.driveFileId,
-        alt: 'media',
-      },
-      {
-        responseType: 'stream',
-      }
-    );
+const fournisseur = facture.storageProvider || 'drive';
+
+if (fournisseur === 'gcs') {
+  if (!storageAdapter || !facture.storageObjectName) {
+    throw new Error('STORAGE_GCS_NON_CONFIGURE');
+  }
+
+  flux = await storageAdapter.download(facture.storageObjectName);
+
+} else if (fournisseur === 'drive') {
+  const drive = await obtenirDriveMemoise();
+
+  const resultat = await drive.files.get(
+    {
+      fileId: facture.driveFileId,
+      alt: 'media',
+    },
+    {
+      responseType: 'stream',
+    }
+  );
+
+  flux = resultat.data;
+
+} else {
+  throw new Error('STORAGE_FOURNISSEUR_INCONNU');
+}
+
+    if (!flux || typeof flux.pipe !== 'function') {
+      throw new Error('STORAGE_FLUX_INVALIDE');
+    }
 
     res.setHeader('Content-Type', 'application/pdf');
     res.setHeader(
@@ -667,8 +901,8 @@ function creerServiceFactures({
       `attachment; filename="${facture.invoiceNumber}.pdf"`
     );
 
-    resultat.data.on('error', erreur => res.destroy(erreur));
-    resultat.data.pipe(res);
+    flux.on('error', erreur => res.destroy(erreur));
+    flux.pipe(res);
 
     return true;
   }

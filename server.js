@@ -21,6 +21,7 @@ const { getAuth } = require('firebase-admin/auth');
 
 
 const { creerServiceFactures } = require('./factures');
+const { creerStorageAdapterGCS } = require('./storageAdapterGCS');
 
 // =====================================================
 // ⚡ CONFIGURATION ENVIRONNEMENT
@@ -115,11 +116,21 @@ try {
     throw error;
   }
 }
+const storageAdapter =
+  !isIsolatedTest && firebaseReady && process.env.GCS_BUCKET_NAME
+    ? creerStorageAdapterGCS({
+        bucketName: process.env.GCS_BUCKET_NAME,
+        keyFilename: firebaseKeyPath,
+        isIsolatedTest
+      })
+    : null;
+
 const serviceFactures = creerServiceFactures({
   db,
   FieldValue,
   firebaseKeyPath,
-  isIsolatedTest
+  isIsolatedTest,
+  storageAdapter
 });
 const brevoConfigured = !isIsolatedTest && !!process.env.BREVO_API_KEY;
 
@@ -1260,11 +1271,43 @@ async function recalculerMontantCommande(commande) {
   let totalCents = 0;
   const detail = [];
 
-  for (const article of articles) {
+   for (const article of articles) {
+    if (!article || typeof article !== 'object' || Array.isArray(article)) {
+      const e = new Error('Article invalide');
+      e.status = 400;
+      e.code = 'ARTICLE_INVALIDE';
+      throw e;
+    }
+
     const productIdBrut = String(article.productId || article.id || '').trim();
     const productId = productIdBrut.replace(/-\d+ml$/i, '');
-    const quantite = Math.max(1, Number(article.quantite || article.quantity || 1));
-    const contenance = article.contenance || '100ml';
+
+    const quantiteBrute = article.quantite ?? article.quantity ?? 1;
+
+const quantite =
+  typeof quantiteBrute === 'number' ||
+  (typeof quantiteBrute === 'string' && quantiteBrute.trim() !== '')
+    ? Number(quantiteBrute)
+    : NaN;
+
+    if (!Number.isSafeInteger(quantite) || quantite < 1) {
+      const e = new Error('Quantité invalide');
+      e.status = 400;
+      e.code = 'QUANTITE_INVALIDE';
+      throw e;
+    }
+
+    const contenance =
+  typeof article.contenance === 'string'
+    ? article.contenance.trim()
+    : '';
+
+if (!contenance) {
+  const e = new Error(`Contenance absente pour le produit ${productId}`);
+  e.status = 400;
+  e.code = 'CONTENANCE_MANQUANTE';
+  throw e;
+}
 
     if (!productId) {
       const e = new Error(`Article sans productId: ${JSON.stringify(article)}`);
@@ -1279,19 +1322,27 @@ async function recalculerMontantCommande(commande) {
       throw e;
     }
 
-        // Prix de référence : d'abord par contenance (nom du produit), sinon prix catalogue
-    const prixParCont = prixParContenance?.[prod.nom]?.[contenance];
-    const prixCatalogue = Number(prod.prix);
+        // Prix de référence : exclusivement depuis la grille tarifaire serveur
+const grilleProduit = prixParContenance?.[prod.nom];
 
-    const prixNormal = Number.isFinite(Number(prixParCont)) && Number(prixParCont) > 0
-      ? Number(prixParCont)
-      : prixCatalogue;
+if (
+  !grilleProduit ||
+  !Object.prototype.hasOwnProperty.call(grilleProduit, contenance)
+) {
+  const e = new Error(`Contenance non tarifée pour ${productId} (${contenance})`);
+  e.status = 400;
+  e.code = 'CONTENANCE_NON_TARIFEE';
+  throw e;
+}
 
-    if (!Number.isFinite(prixNormal) || prixNormal <= 0) {
-      const e = new Error(`Prix invalide pour ${productId} (${contenance})`);
-      e.status = 500; e.code = 'PRIX_INVALIDE';
-      throw e;
-    }
+const prixNormal = Number(grilleProduit[contenance]);
+
+if (!Number.isFinite(prixNormal) || prixNormal <= 0) {
+  const e = new Error(`Prix invalide pour ${productId} (${contenance})`);
+  e.status = 500;
+  e.code = 'PRIX_INVALIDE';
+  throw e;
+}
 
     // Prix appliqué : flash si éligible, sinon normal
     let prixUnitaire = prixNormal;
@@ -1307,7 +1358,22 @@ async function recalculerMontantCommande(commande) {
     }
 
     const sousTotalCents = Math.round(prixUnitaire * quantite * 100);
-    totalCents += sousTotalCents;
+
+if (!Number.isSafeInteger(sousTotalCents) || sousTotalCents <= 0) {
+  const e = new Error('Sous-total invalide');
+  e.status = 400;
+  e.code = 'MONTANT_ARTICLE_INVALIDE';
+  throw e;
+}
+
+totalCents += sousTotalCents;
+
+if (!Number.isSafeInteger(totalCents)) {
+  const e = new Error('Total de commande invalide');
+  e.status = 400;
+  e.code = 'MONTANT_COMMANDE_INVALIDE';
+  throw e;
+}
 
     detail.push({
       productId,
@@ -1325,6 +1391,12 @@ async function recalculerMontantCommande(commande) {
   const reduction = Number(commande.reductionAppliquee || 0);
   if (Number.isFinite(reduction) && reduction > 0 && reduction < 100) {
     totalCents = Math.round(totalCents * (1 - reduction / 100));
+  }
+  if (!Number.isSafeInteger(totalCents) || totalCents <= 0) {
+    const e = new Error('Montant final invalide');
+    e.status = 400;
+    e.code = 'MONTANT_COMMANDE_INVALIDE';
+    throw e;
   }
 
   return { montantCents: totalCents, detail, reduction };
