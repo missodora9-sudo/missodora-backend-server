@@ -22,6 +22,7 @@ const { getAuth } = require('firebase-admin/auth');
 
 const { creerServiceFactures } = require('./factures');
 const { creerStorageAdapterGCS } = require('./storageAdapterGCS');
+const { creerStorageAdapterMemoire } = require('./storageAdapterMemoire');
 
 // =====================================================
 // ⚡ CONFIGURATION ENVIRONNEMENT
@@ -116,14 +117,32 @@ try {
     throw error;
   }
 }
-const storageAdapter =
-  !isIsolatedTest && firebaseReady && process.env.GCS_BUCKET_NAME
-    ? creerStorageAdapterGCS({
-        bucketName: process.env.GCS_BUCKET_NAME,
-        keyFilename: firebaseKeyPath,
-        isIsolatedTest
-      })
-    : null;
+let storageAdapter;
+
+if (isIsolatedTest) {
+  storageAdapter = creerStorageAdapterMemoire().adapter;
+} else {
+  if (!firebaseReady) {
+    throw new Error(
+      'DEMARRAGE_REFUSE : Firebase Admin non initialise.'
+    );
+  }
+
+  if (
+    !process.env.GCS_BUCKET_NAME ||
+    !process.env.GCS_BUCKET_NAME.trim()
+  ) {
+    throw new Error(
+      'DEMARRAGE_REFUSE : GCS_BUCKET_NAME manquant.'
+    );
+  }
+
+  storageAdapter = creerStorageAdapterGCS({
+    bucketName: process.env.GCS_BUCKET_NAME,
+    keyFilename: firebaseKeyPath,
+    isIsolatedTest: false
+  });
+}
 
 const serviceFactures = creerServiceFactures({
   db,
@@ -481,7 +500,7 @@ if (commande.statut === 'payée') {
     });
 
     // Génération de la facture officielle après confirmation du paiement.
-    // Une erreur Drive ne doit jamais annuler ni faire échouer le paiement Stripe.
+    // Une erreur de génération ou d'archivage GCS ne doit jamais annuler ni faire échouer le paiement Stripe.
     try {
       const commandeFactureSnap = await commandeRef.get();
       if (commandeFactureSnap.exists) {
