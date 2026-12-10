@@ -1248,6 +1248,15 @@ const STATUTS_PAYABLES = [
   'en attente',
   'en attente de paiement',
   'non payé'
+  
+];
+
+// Statuts autorisés pour une commande après paiement
+const STATUTS_COMMANDE = [
+  'payée',
+  'expédiée',
+  'livrée',
+  'annulée'
 ];
 
 function estStatutPayable(statut) {
@@ -2380,6 +2389,128 @@ app.get('/admin/orders/:id', requireAdmin, async (req, res) => {
 // =====================================================
 // ❤️ SANTÉ DU SERVEUR
 // =====================================================
+
+app.put('/admin/orders/:id/status', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const commandeId = String(req.params.id || '').trim();
+    const nouveauStatut = String(req.body?.statut || '').trim().toLowerCase();
+
+    if (!commandeId) {
+      return res.status(400).json({ error: 'ID commande requis' });
+    }
+
+    if (!STATUTS_COMMANDE.includes(nouveauStatut)) {
+      return res.status(400).json({
+        error: 'Statut invalide',
+        statutsAutorises: STATUTS_COMMANDE
+      });
+    }
+
+    const commandeRef = db.collection('commandes').doc(commandeId);
+    const commandeSnap = await commandeRef.get();
+
+    if (!commandeSnap.exists) {
+      return res.status(404).json({ error: 'Commande introuvable' });
+    }
+
+    const commande = commandeSnap.data();
+    const ancienStatut = String(commande.statut || '').trim().toLowerCase();
+
+    if (ancienStatut === 'annulée') {
+      return res.status(409).json({
+        error: 'Une commande annulée ne peut plus changer de statut.'
+      });
+    }
+
+    if (nouveauStatut === 'annulée' && ['expédiée', 'livrée'].includes(ancienStatut)) {
+      return res.status(409).json({
+        error: 'Une commande expédiée ou livrée ne peut pas être annulée.'
+      });
+    }
+
+    await commandeRef.update({
+      statut: nouveauStatut,
+      statutModifiePar: req.adminUid,
+      statutModifieLe: new Date(),
+    });
+
+    console.log(`[ADMIN] Commande ${commandeId} : ${ancienStatut} → ${nouveauStatut} (par ${req.adminUid})`);
+
+    return res.json({
+      success: true,
+      commandeId,
+      ancienStatut,
+      nouveauStatut
+    });
+  } catch (error) {
+    console.error('[ADMIN] Erreur changement statut commande:', error);
+    return res.status(500).json({ error: 'Impossible de modifier le statut de la commande' });
+  }
+});
+
+// =====================================================
+// 📊 STATISTIQUES ADMIN
+// =====================================================
+
+app.get('/admin/stats', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const commandesSnap = await db.collection('commandes').get();
+    const usersSnap = await db.collection('users').get();
+
+    let chiffreAffaires = 0;
+    let commandesPayees = 0;
+    let commandesExpediees = 0;
+    let commandesLivrees = 0;
+    let commandesAnnulees = 0;
+    let commandesEnAttente = 0;
+
+    commandesSnap.docs.forEach((doc) => {
+      const data = doc.data();
+      const statut = String(data.statut || '').trim().toLowerCase();
+      const montant = Number(data.montantRecalcule || data.total || 0);
+
+      if (statut === 'payée' || statut === 'payee') {
+        commandesPayees += 1;
+        chiffreAffaires += montant;
+      } else if (statut === 'expédiée' || statut === 'expediee') {
+        commandesExpediees += 1;
+        chiffreAffaires += montant;
+      } else if (statut === 'livrée' || statut === 'livree') {
+        commandesLivrees += 1;
+        chiffreAffaires += montant;
+      } else if (statut === 'annulée' || statut === 'annulee') {
+        commandesAnnulees += 1;
+      } else {
+        commandesEnAttente += 1;
+      }
+    });
+
+    return res.json({
+      success: true,
+      stats: {
+        chiffreAffaires: Math.round(chiffreAffaires * 100) / 100,
+        commandesPayees,
+        commandesExpediees,
+        commandesLivrees,
+        commandesAnnulees,
+        commandesEnAttente,
+        totalCommandes: commandesSnap.size,
+        totalUtilisateurs: usersSnap.size,
+      }
+    });
+  } catch (error) {
+    console.error('[ADMIN] Erreur stats:', error);
+    return res.status(500).json({ error: 'Impossible de charger les statistiques' });
+  }
+});
 
 app.get('/health', (req, res) => {
   res.json({
