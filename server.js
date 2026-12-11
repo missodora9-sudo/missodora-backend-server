@@ -1196,34 +1196,59 @@ const promoCodes = {
   SOSO70: 70
 };
 
-app.post('/verify-promo', (req, res) => {
-  console.log('📨 Requête /verify-promo:', req.body);
-
+app.post('/verify-promo', async (req, res) => {
   const { code } = req.body;
 
   if (!code || typeof code !== 'string') {
-    return res.status(400).json({
-      valid: false,
-      message: 'Code promo manquant'
-    });
+    return res.status(400).json({ valid: false, message: 'Code promo manquant' });
   }
 
   const upperCode = code.toUpperCase().trim();
+
+  try {
+    if (db) {
+      const docSnap = await db.collection('promo_codes').doc(upperCode).get();
+
+      if (docSnap.exists) {
+        const promo = docSnap.data();
+
+        if (promo.isActive === false) {
+          return res.json({ valid: false, reduction: 0, message: 'Code promo désactivé' });
+        }
+
+        if (promo.expiresAt) {
+          const expDate = promo.expiresAt.toDate
+            ? promo.expiresAt.toDate()
+            : new Date(promo.expiresAt);
+
+          if (expDate < new Date()) {
+            return res.json({ valid: false, reduction: 0, message: 'Code promo expiré' });
+          }
+        }
+
+        return res.json({
+          valid: true,
+          reduction: Number(promo.reduction) || 0,
+          message: `Code promo valide : ${promo.reduction}% de réduction !`,
+        });
+      }
+    }
+  } catch (error) {
+    console.error('[PROMO] Erreur vérification Firestore:', error);
+  }
+
+  // Fallback : anciens codes codés en dur
   const reduction = promoCodes[upperCode];
 
   if (reduction !== undefined) {
     return res.json({
       valid: true,
       reduction,
-      message: `Code promo valide : ${reduction}% de réduction !`
+      message: `Code promo valide : ${reduction}% de réduction !`,
     });
   }
 
-  return res.json({
-    valid: false,
-    reduction: 0,
-    message: 'Code promo invalide'
-  });
+  return res.json({ valid: false, reduction: 0, message: 'Code promo invalide' });
 });
 
 // =====================================================
@@ -2451,6 +2476,184 @@ app.put('/admin/orders/:id/status', requireAdmin, async (req, res) => {
     return res.status(500).json({ error: 'Impossible de modifier le statut de la commande' });
   }
 });
+
+// =====================================================
+// 🎁 GESTION DES CODES PROMO (ADMIN)
+// =====================================================
+
+app.get('/admin/promos', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const snapshot = await db.collection('promo_codes').orderBy('code', 'asc').get();
+    const promos = snapshot.docs.map((doc) => ({
+      id: doc.id,
+      ...doc.data(),
+    }));
+
+    return res.json({ success: true, promos });
+  } catch (error) {
+    console.error('[ADMIN] Erreur liste promos:', error);
+    return res.status(500).json({ error: 'Impossible de charger les codes promo' });
+  }
+});
+
+app.post('/admin/promos', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const code = String(req.body?.code || '').trim().toUpperCase();
+    const reduction = Number(req.body?.reduction);
+    const expiresAt = req.body?.expiresAt ? new Date(req.body.expiresAt) : null;
+
+    if (!code || code.length < 3 || code.length > 30) {
+      return res.status(400).json({ error: 'Code invalide (3 à 30 caractères)' });
+    }
+
+    if (!Number.isFinite(reduction) || reduction <= 0 || reduction >= 100) {
+      return res.status(400).json({ error: 'Réduction invalide (entre 1 et 99)' });
+    }
+
+    const existing = await db.collection('promo_codes').doc(code).get();
+    if (existing.exists) {
+      return res.status(409).json({ error: 'Ce code existe déjà' });
+    }
+
+    await db.collection('promo_codes').doc(code).set({
+      code,
+      reduction,
+      isActive: true,
+      expiresAt: expiresAt || null,
+      createdAt: new Date(),
+      createdBy: req.adminUid,
+    });
+
+    console.log(`[ADMIN] Code promo créé : ${code} (${reduction}%)`);
+    return res.json({ success: true, code, reduction });
+  } catch (error) {
+    console.error('[ADMIN] Erreur création promo:', error);
+    return res.status(500).json({ error: 'Impossible de créer le code promo' });
+  }
+});
+
+app.delete('/admin/promos/:code', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const code = String(req.params.code || '').trim().toUpperCase();
+    if (!code) {
+      return res.status(400).json({ error: 'Code requis' });
+    }
+
+    const docRef = db.collection('promo_codes').doc(code);
+    const docSnap = await docRef.get();
+
+    if (!docSnap.exists) {
+      return res.status(404).json({ error: 'Code promo introuvable' });
+    }
+
+    await docRef.update({ isActive: false, disabledAt: new Date(), disabledBy: req.adminUid });
+
+    console.log(`[ADMIN] Code promo désactivé : ${code}`);
+    return res.json({ success: true, code });
+  } catch (error) {
+    console.error('[ADMIN] Erreur désactivation promo:', error);
+    return res.status(500).json({ error: 'Impossible de désactiver le code promo' });
+  }
+});
+
+// =====================================================
+// ⚡ GESTION DES VENTES FLASH (ADMIN)
+// =====================================================
+
+app.get('/admin/flash-sale', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const docSnap = await db.collection('flash_sales').doc('active_sale').get();
+
+    if (!docSnap.exists) {
+      return res.json({ success: true, flashSale: null });
+    }
+
+    const data = docSnap.data();
+    const endTimestamp = Number(data.endTimestamp || 0);
+    const isActive = endTimestamp > Date.now();
+
+    return res.json({
+      success: true,
+      flashSale: {
+        ...data,
+        isActive,
+        timeLeft: isActive ? Math.floor((endTimestamp - Date.now()) / 1000) : 0,
+      },
+    });
+  } catch (error) {
+    console.error('[ADMIN] Erreur lecture vente flash:', error);
+    return res.status(500).json({ error: 'Impossible de charger la vente flash' });
+  }
+});
+
+app.post('/admin/flash-sale', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const produitsDetail = Array.isArray(req.body?.produitsDetail)
+      ? req.body.produitsDetail
+      : [];
+    const dureeHeures = Number(req.body?.dureeHeures || 24);
+
+    if (produitsDetail.length === 0) {
+      return res.status(400).json({ error: 'Aucun produit sélectionné' });
+    }
+
+    if (!Number.isFinite(dureeHeures) || dureeHeures <= 0 || dureeHeures > 168) {
+      return res.status(400).json({ error: 'Durée invalide (1 à 168 heures)' });
+    }
+
+    const endTimestamp = Date.now() + dureeHeures * 60 * 60 * 1000;
+
+    await db.collection('flash_sales').doc('active_sale').set({
+      produitsDetail,
+      endTimestamp,
+      stockLeft: produitsDetail.reduce((sum, p) => sum + Number(p.stockLeft || 0), 0),
+      createdAt: new Date(),
+      createdBy: req.adminUid,
+    });
+
+    console.log(`[ADMIN] Vente flash créée : ${produitsDetail.length} produit(s), ${dureeHeures}h`);
+    return res.json({ success: true, endTimestamp, produitsDetail });
+  } catch (error) {
+    console.error('[ADMIN] Erreur création vente flash:', error);
+    return res.status(500).json({ error: 'Impossible de créer la vente flash' });
+  }
+});
+
+app.delete('/admin/flash-sale', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    await db.collection('flash_sales').doc('active_sale').delete();
+    console.log('[ADMIN] Vente flash arrêtée');
+    return res.json({ success: true });
+  } catch (error) {
+    console.error('[ADMIN] Erreur arrêt vente flash:', error);
+    return res.status(500).json({ error: 'Impossible d\'arrêter la vente flash' });
+  }
+});
+
 
 // =====================================================
 // 📊 STATISTIQUES ADMIN
