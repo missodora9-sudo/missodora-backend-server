@@ -291,9 +291,11 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
     return res.status(400).send('Signature Stripe invalide');
   }
 
-  if (event.type !== 'payment_intent.succeeded') {
-    return res.status(200).json({ received: true, ignored: true });
-  }
+  if (
+  !['payment_intent.succeeded', 'payment_intent.canceled'].includes(event.type)
+) {
+  return res.status(200).json({ received: true, ignored: true });
+}
 
   const paymentIntent = event.data.object;
 
@@ -309,6 +311,161 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
 
     const commandeRef = db.collection('commandes').doc(commandeId);
     const eventRef = db.collection('stripe_webhook_events').doc(event.id);
+	    // =====================================================
+    // ANNULATION DÉFINITIVE D'UN PAYMENTINTENT
+    // =====================================================
+    if (event.type === 'payment_intent.canceled') {
+      const resultatAnnulation = await db.runTransaction(async (transaction) => {
+        const eventSnap = await transaction.get(eventRef);
+
+        if (eventSnap.exists) {
+          return { duplicate: true };
+        }
+
+        const commandeSnap = await transaction.get(commandeRef);
+
+        if (!commandeSnap.exists) {
+          transaction.create(eventRef, {
+            status: 'rejected',
+            reason: 'Commande introuvable lors de l’annulation',
+            createdAt: new Date()
+          });
+
+          return { released: false };
+        }
+
+        const commande = commandeSnap.data();
+
+        if (String(commande.userId || '') !== uid) {
+          transaction.create(eventRef, {
+            status: 'rejected',
+            reason: 'Propriétaire incorrect lors de l’annulation',
+            commandeId,
+            createdAt: new Date()
+          });
+
+          return { released: false };
+        }
+
+        const tentative = commande.paymentCreationAttempt || null;
+
+// Ne jamais libérer une réservation si le paiement est déjà confirmé.
+if (
+  commande.statut === 'payée' ||
+  String(tentative?.status || '') === 'succeeded'
+) {
+  transaction.create(eventRef, {
+    status: 'rejected',
+    reason: 'Annulation refusée : paiement déjà confirmé',
+    commandeId,
+    attemptId,
+    paymentIntentId: paymentIntent.id,
+    createdAt: new Date()
+  });
+
+  return { released: false, alreadyPaid: true };
+}
+
+        if (
+  !attemptId ||
+  !tentative ||
+  String(tentative.attemptId || '') !== attemptId ||
+  (
+    tentative.paymentIntentId &&
+    String(tentative.paymentIntentId) !== paymentIntent.id
+  )
+)
+		{
+          transaction.create(eventRef, {
+            status: 'rejected',
+            reason: 'Tentative incorrecte lors de l’annulation',
+            commandeId,
+            attemptId,
+            createdAt: new Date()
+          });
+
+          return { released: false };
+        }
+
+        const codePromo = String(
+          commande.codePromo || tentative.codePromo || ''
+        ).trim().toUpperCase();
+
+        const promoRef = codePromo
+          ? db.collection('promo_codes').doc(codePromo)
+          : null;
+
+        const promoSnap = promoRef
+          ? await transaction.get(promoRef)
+          : null;
+
+        const promo = promoSnap?.exists
+          ? promoSnap.data()
+          : null;
+
+        const reservationCorrespond = Boolean(
+          promo &&
+          promo.status === 'reserved' &&
+          String(promo.reservedByUid || '') === uid &&
+          String(promo.reservedCommandeId || '') === commandeId &&
+          String(promo.reservedAttemptId || '') === attemptId &&
+          (
+            !promo.reservedPaymentIntentId ||
+            String(promo.reservedPaymentIntentId) === paymentIntent.id
+          )
+        );
+
+        if (reservationCorrespond) {
+          transaction.update(promoRef, {
+            status: 'active',
+            isActive: true,
+
+            reservedByUid: null,
+            reservedCommandeId: null,
+            reservedAttemptId: null,
+            reservedPaymentIntentId: null,
+            reservedAt: null,
+
+            updatedAt: new Date()
+          });
+        }
+
+        transaction.update(commandeRef, {
+          paymentCreationAttempt: {
+            ...tentative,
+            status: 'canceled',
+            paymentIntentId: paymentIntent.id,
+            canceledAt: new Date()
+          },
+          paymentCreationLock: FieldValue.delete(),
+          updatedAt: new Date()
+        });
+
+        transaction.create(eventRef, {
+          status: 'processed',
+          type: event.type,
+          commandeId,
+          uid,
+          attemptId,
+          paymentIntentId: paymentIntent.id,
+          promoReservationReleased: reservationCorrespond,
+          createdAt: new Date()
+        });
+
+        return { released: reservationCorrespond };
+      });
+
+      console.log(
+        '[STRIPE WEBHOOK] Annulation traitée :',
+        commandeId,
+        resultatAnnulation
+      );
+
+      return res.status(200).json({
+        received: true,
+        canceled: true
+      });
+    }
 
     await db.runTransaction(async (transaction) => {
       const eventSnap = await transaction.get(eventRef);
@@ -327,6 +484,7 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
       }
 
       const commande = commandeSnap.data();
+
 
       if (String(commande.userId || '') !== uid) {
         transaction.create(eventRef, {
@@ -424,11 +582,77 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
         return;
       }
 
+	  // Vérification de la réservation du code promo dans cette transaction.
+const codePromoCommande = String(
+  tentative?.codePromo || commande.codePromo || ''
+).trim().toUpperCase();
+
+const promoRef = codePromoCommande
+  ? db.collection('promo_codes').doc(codePromoCommande)
+  : null;
+
+const promoSnap = promoRef
+  ? await transaction.get(promoRef)
+  : null;
+
+const promo = promoSnap?.exists
+  ? promoSnap.data()
+  : null;
+
+const promoReservationCorrespond = Boolean(
+  attemptId &&
+  promo &&
+  promo.status === 'reserved' &&
+  String(promo.reservedByUid || '') === uid &&
+  String(promo.reservedCommandeId || '') === commandeId &&
+  String(promo.reservedAttemptId || '') === attemptId &&
+  (
+    !promo.reservedPaymentIntentId ||
+    String(promo.reservedPaymentIntentId) === paymentIntent.id
+  )
+);
+      // Consommation définitive du code promo après confirmation Stripe.
+      // Le code n'est marqué utilisé que si sa réservation correspond
+      // exactement à cette commande et à cette tentative.
+      const marquerPromoCommeUtilise = () => {
+        if (
+  !codePromoCommande ||
+  !promoReservationCorrespond ||
+  !promoRef
+) {
+          return false;
+        }
+
+        transaction.update(promoRef, {
+          status: 'used',
+          isActive: false,
+
+          usedByUid: uid,
+          usedCommandeId: commandeId,
+          usedPaymentIntentId: paymentIntent.id,
+          usedAt: new Date(),
+
+          reservedByUid: null,
+          reservedCommandeId: null,
+          reservedAttemptId: null,
+          reservedPaymentIntentId: null,
+          reservedAt: null,
+
+          updatedAt: new Date()
+        });
+
+        return true;
+      };
+
 if (commande.statut === 'payée') {
   const memePaymentIntent =
     String(commande.stripePaymentIntentId || '') === paymentIntent.id;
 
   // Nettoyage uniquement si c'est bien le même paiement.
+
+    if (memePaymentIntent) {
+    marquerPromoCommeUtilise();
+  }
   if (memePaymentIntent && attemptId) {
     transaction.update(commandeRef, {
       stripePaymentStatus: 'succeeded',
@@ -484,6 +708,7 @@ if (commande.statut === 'payée') {
           succeededAt: new Date()
         };
       }
+	        marquerPromoCommeUtilise();
 
       transaction.update(commandeRef, miseAJour);
 
@@ -498,6 +723,7 @@ if (commande.statut === 'payée') {
         createdAt: new Date()
       });
     });
+
 
     // Génération de la facture officielle après confirmation du paiement.
     // Une erreur de génération ou d'archivage GCS ne doit jamais annuler ni faire échouer le paiement Stripe.
@@ -542,7 +768,7 @@ if (commande.statut === 'payée') {
 app.use(express.json());
 
 
-	
+
  // =====================================================
  // 🔐 PROTECTION DES ROUTES ADMINISTRATEUR
  // =====================================================
@@ -723,7 +949,7 @@ app.post('/account/delete', requireUser, async (req, res) => {
 
     for (const orderDoc of ordersSnapshot.docs) {
       const commande = orderDoc.data();
-       
+
 	   const statutCommande = String(commande.statut || '').trim().toLowerCase();
 
 if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiement') {
@@ -876,7 +1102,7 @@ app.post('/profile/email-verification/request', requireUser, async (req, res) =>
       .collection('emailContactVerifications')
       .doc(req.uid);
 
-    
+
 const rateLimitRef = db
   .collection('emailVerificationRateLimits')
   .doc(req.uid);
@@ -987,7 +1213,7 @@ if (resultatLimite.bloque) {
       attempts: 0
     });
 
-    
+
 try {
   const brevoResponse = await fetch(
     'https://api.brevo.com/v3/smtp/email',
@@ -1042,7 +1268,7 @@ try {
     throw new Error('Échec de l’envoi via Brevo');
   }
 
-} 
+}
   catch (mailError) {
   await verificationRef.delete();
 
@@ -1053,8 +1279,8 @@ try {
   });
 }
 
-	
-	
+
+
 
     console.log('📧 Code de vérification envoyé à :', email);
 
@@ -1189,66 +1415,111 @@ app.post('/profile/email-verification/confirm', requireUser, async (req, res) =>
 // 🎁 CODES PROMOTIONNELS
 // =====================================================
 
-const promoCodes = {
-  PROMO10: 10,
-  PROMO20: 20,
-  BLACKFRIDAY: 50,
-  SOSO70: 70
-};
 
 app.post('/verify-promo', async (req, res) => {
   const { code } = req.body;
 
   if (!code || typeof code !== 'string') {
-    return res.status(400).json({ valid: false, message: 'Code promo manquant' });
-  }
-
-  const upperCode = code.toUpperCase().trim();
-
-  try {
-    if (db) {
-      const docSnap = await db.collection('promo_codes').doc(upperCode).get();
-
-      if (docSnap.exists) {
-        const promo = docSnap.data();
-
-        if (promo.isActive === false) {
-          return res.json({ valid: false, reduction: 0, message: 'Code promo désactivé' });
-        }
-
-        if (promo.expiresAt) {
-          const expDate = promo.expiresAt.toDate
-            ? promo.expiresAt.toDate()
-            : new Date(promo.expiresAt);
-
-          if (expDate < new Date()) {
-            return res.json({ valid: false, reduction: 0, message: 'Code promo expiré' });
-          }
-        }
-
-        return res.json({
-          valid: true,
-          reduction: Number(promo.reduction) || 0,
-          message: `Code promo valide : ${promo.reduction}% de réduction !`,
-        });
-      }
-    }
-  } catch (error) {
-    console.error('[PROMO] Erreur vérification Firestore:', error);
-  }
-
-  // Fallback : anciens codes codés en dur
-  const reduction = promoCodes[upperCode];
-
-  if (reduction !== undefined) {
-    return res.json({
-      valid: true,
-      reduction,
-      message: `Code promo valide : ${reduction}% de réduction !`,
+    return res.status(400).json({
+      valid: false,
+      reduction: 0,
+      message: 'Code promo manquant'
     });
   }
 
-  return res.json({ valid: false, reduction: 0, message: 'Code promo invalide' });
+  if (!db) {
+    return res.status(503).json({
+      valid: false,
+      reduction: 0,
+      message: 'Service de vérification indisponible'
+    });
+  }
+
+  const upperCode = code.trim().toUpperCase();
+
+  if (!upperCode) {
+    return res.status(400).json({
+      valid: false,
+      reduction: 0,
+      message: 'Code promo manquant'
+    });
+  }
+
+  try {
+    const promoRef = db.collection('promo_codes').doc(upperCode);
+    const promoSnap = await promoRef.get();
+
+    if (!promoSnap.exists) {
+      return res.json({
+        valid: false,
+        reduction: 0,
+        message: 'Code promo invalide'
+      });
+    }
+
+    const promo = promoSnap.data();
+
+    if (
+      promo.isActive !== true ||
+      promo.status === 'used' ||
+      promo.status === 'reserved' ||
+      promo.usedAt ||
+      promo.usedByUid ||
+      promo.reservedByUid
+    ) {
+      return res.json({
+        valid: false,
+        reduction: 0,
+        message: 'Ce code promo n’est plus disponible'
+      });
+    }
+
+    if (promo.expiresAt) {
+      const expDate = promo.expiresAt.toDate
+        ? promo.expiresAt.toDate()
+        : new Date(promo.expiresAt);
+
+      if (
+        Number.isNaN(expDate.getTime()) ||
+        expDate.getTime() < Date.now()
+      ) {
+        return res.json({
+          valid: false,
+          reduction: 0,
+          message: 'Code promo expiré'
+        });
+      }
+    }
+
+    const reduction = Number(promo.reduction);
+
+    if (
+      !Number.isFinite(reduction) ||
+      reduction <= 0 ||
+      reduction >= 100
+    ) {
+      return res.json({
+        valid: false,
+        reduction: 0,
+        message: 'Réduction du code promo invalide'
+      });
+    }
+
+    return res.json({
+      valid: true,
+      reduction,
+      message: `Code promo valide : ${reduction}% de réduction !`
+    });
+
+  } catch (error) {
+    console.error('[PROMO] Erreur vérification Firestore:', error);
+
+    return res.status(500).json({
+      valid: false,
+      reduction: 0,
+      message: 'Impossible de vérifier ce code promo'
+    });
+  }
 });
 
 // =====================================================
@@ -1273,7 +1544,7 @@ const STATUTS_PAYABLES = [
   'en attente',
   'en attente de paiement',
   'non payé'
-  
+
 ];
 
 // Statuts autorisés pour une commande après paiement
@@ -1515,20 +1786,68 @@ app.post('/create-payment-intent', requireUser, async (req, res) => {
 const codePromoNormalise =
   typeof codePromo === 'string' ? codePromo.trim().toUpperCase() : '';
 
-const reductionPromo = codePromoNormalise
-  ? promoCodes[codePromoNormalise]
-  : 0;
+let reductionPromo = 0;
+let promoData = null;
+
+if (codePromoNormalise) {
+  const promoRef = db.collection('promo_codes').doc(codePromoNormalise);
+  const promoSnap = await promoRef.get();
+
+  if (!promoSnap.exists) {
+    return res.status(400).json({
+      error: 'CODE_PROMO_INVALIDE',
+      message: 'Ce code promo est invalide.'
+    });
+  }
+
+  promoData = promoSnap.data();
+
+  if (
+    promoData.isActive !== true ||
+    promoData.status === 'used' ||
+    promoData.usedAt ||
+    promoData.usedByUid
+  ) {
+    return res.status(400).json({
+      error: 'CODE_PROMO_INDISPONIBLE',
+      message: 'Ce code promo n’est plus disponible.'
+    });
+  }
+
+  if (promoData.expiresAt) {
+    const dateExpiration = promoData.expiresAt.toDate
+      ? promoData.expiresAt.toDate()
+      : new Date(promoData.expiresAt);
+
+    if (
+      Number.isNaN(dateExpiration.getTime()) ||
+      dateExpiration.getTime() < Date.now()
+    ) {
+      return res.status(400).json({
+        error: 'CODE_PROMO_EXPIRE',
+        message: 'Ce code promo est expiré.'
+      });
+    }
+  }
+
+  reductionPromo = Number(promoData.reduction);
+
+  if (
+    !Number.isFinite(reductionPromo) ||
+    reductionPromo <= 0 ||
+    reductionPromo >= 100
+  ) {
+    return res.status(400).json({
+      error: 'REDUCTION_PROMO_INVALIDE',
+      message: 'La réduction de ce code promo est invalide.'
+    });
+  }
+}
   console.log('🎁 Promo backend:', {
   codePromoNormalise: codePromoNormalise || null,
   reductionPromo,
 });
 
-if (codePromoNormalise && reductionPromo === undefined) {
-  return res.status(400).json({
-    error: 'PROMO_INVALIDE',
-    message: 'Ce code promotionnel est invalide.'
-  });
-}
 
 if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
   return res.status(400).json({
@@ -1569,6 +1888,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
   }
       const commande = commandeSnap.data();
 
+
       // La commande doit appartenir au client authentifié
       if (String(commande.userId || '') !== req.uid) {
         return res.status(403).json({
@@ -1585,7 +1905,7 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
         });
       }
 
- 
+
 
       // Recalcul serveur
       let recalcul;
@@ -1683,65 +2003,95 @@ if (commande.stripePaymentIntentId) {
     });
   }
 
-  // Si le montant a changé, vérifier si l'ancien paiement
-  // peut être annulé sans risque.
-  if (ancienIntent.amount !== recalcul.montantCents) {
+  // Vérifier que le PaymentIntent correspond aussi au code promo demandé.
+const ancienCodePromo = String(
+  tentativePaiement?.codePromo ?? commande.codePromo ?? ''
+).trim().toUpperCase();
 
-    // Annulation automatique uniquement si :
-    // - le paiement attend un moyen de paiement ;
-    // - aucun moyen de paiement n'est associé.
-    if (
-      ancienIntent.status === 'requires_payment_method' &&
-      !ancienIntent.payment_method
-    ) {
-      console.log('♻️ Ancien PaymentIntent incomplet à remplacer:', {
-        paymentIntentId: ancienIntent.id,
-        ancienMontant: ancienIntent.amount,
-        nouveauMontant: recalcul.montantCents
-      });
+const ancienneReduction = Number(
+  tentativePaiement?.reductionAppliquee ??
+  commande.reductionAppliquee ??
+  0
+);
 
-      await stripe.paymentIntents.cancel(ancienIntent.id);
+const memeCodePromo =
+  ancienCodePromo === codePromoNormalise &&
+  ancienneReduction === reductionPromo;
 
-      console.log('✅ Ancien PaymentIntent annulé:', ancienIntent.id);
-    } else {
-      return res.status(409).json({
-        error: 'MONTANT_PAYMENT_INTENT_MODIFIE',
-        message: 'Le paiement précédent doit être vérifié avant de modifier son montant.'
-      });
-    }
+const parametresPaiementIdentiques =
+  ancienIntent.amount === recalcul.montantCents &&
+  memeCodePromo;
+
+// Un PaymentIntent annulé peut toujours être remplacé.
+if (ancienIntent.status === 'canceled') {
+  // On continue vers la création d'une nouvelle tentative.
+} else if (!parametresPaiementIdentiques) {
+
+  // Annulation uniquement si aucun moyen de paiement n'est associé
+  // et que Stripe attend encore un moyen de paiement.
+  if (
+    ancienIntent.status === 'requires_payment_method' &&
+    !ancienIntent.payment_method
+  ) {
+    console.log('Ancien PaymentIntent à remplacer :', {
+      paymentIntentId: ancienIntent.id,
+      ancienMontant: ancienIntent.amount,
+      nouveauMontant: recalcul.montantCents,
+      ancienCodePromo,
+      nouveauCodePromo: codePromoNormalise
+    });
+
+    const intentAnnule = await stripe.paymentIntents.cancel(
+  ancienIntent.id
+);
+
+if (intentAnnule.status !== 'canceled') {
+  return res.status(409).json({
+    error: 'ANNULATION_PAIEMENT_NON_CONFIRMEE',
+    message: 'L’annulation du paiement précédent n’a pas été confirmée par Stripe.'
+  });
+}
+
+console.log('Ancien PaymentIntent annulé et confirmé :', intentAnnule.id);
+
   } else {
+    return res.status(409).json({
+      error: 'PAYMENT_INTENT_MODIFIE',
+      message: 'Le paiement précédent doit être vérifié avant de modifier le montant ou le code promotionnel.'
+    });
+  }
 
-    // Même montant : réutiliser le paiement existant
-    if (
-      ['requires_payment_method', 'requires_confirmation', 'requires_action'].includes(
-        ancienIntent.status
-      )
-    ) {
-      console.log('♻️ Réutilisation du PaymentIntent existant:', {
-        commandeId: commandeRef.id,
-        paymentIntentId: ancienIntent.id,
-        status: ancienIntent.status
-      });
+} else {
 
-      return res.json({
-        clientSecret: ancienIntent.client_secret,
-        paymentIntentId: ancienIntent.id,
-        montantRecalcule: recalcul.montantCents
-      });
-    }
+  // Même montant et même code promo : réutilisation autorisée.
+  if (
+    [
+      'requires_payment_method',
+      'requires_confirmation',
+      'requires_action'
+    ].includes(ancienIntent.status)
+  ) {
+    console.log('Réutilisation du PaymentIntent existant :', {
+      commandeId: commandeRef.id,
+      paymentIntentId: ancienIntent.id,
+      status: ancienIntent.status
+    });
 
-    // Un paiement annulé peut être remplacé
-    if (ancienIntent.status !== 'canceled') {
-      return res.status(409).json({
-        error: 'PAYMENT_INTENT_NON_REUTILISABLE',
-        message: 'Le paiement précédent doit être vérifié avant de recommencer.'
-      });
-    }
+    return res.json({
+      clientSecret: ancienIntent.client_secret,
+      paymentIntentId: ancienIntent.id,
+      montantRecalcule: recalcul.montantCents
+    });
+  }
+
+    return res.status(409).json({
+    error: 'PAYMENT_INTENT_NON_REUTILISABLE',
+    message: 'Le paiement précédent doit être vérifié avant de recommencer.'
+  });
   }
 }
 
-      
-      const attemptId = crypto.randomUUID();
+const attemptId = crypto.randomUUID();
       const idempotencyKey = `missodora-${attemptId}`;
 
       console.log('🔐 Réservation du paiement:', {
@@ -1874,9 +2224,169 @@ if (commande.stripePaymentIntentId) {
           };
         }
 
+
+        // Vérifier et réserver le code promo dans la même transaction
+        // que la commande, afin d'empêcher toute utilisation concurrente.
+
+        const ancienCodePromoTransaction = String(
+          previousAttempt.codePromo ?? current.codePromo ?? ''
+        ).trim().toUpperCase();
+
+        const ancienPromoRef = ancienCodePromoTransaction
+          ? db.collection('promo_codes').doc(ancienCodePromoTransaction)
+          : null;
+
+        const nouveauPromoRef = codePromoNormalise
+          ? db.collection('promo_codes').doc(codePromoNormalise)
+          : null;
+
+        let anciennePromoSnap = null;
+        let nouvellePromoSnap = null;
+
+        // Toutes les lectures Firestore doivent précéder les écritures.
+        if (
+          ancienCodePromoTransaction &&
+          ancienCodePromoTransaction === codePromoNormalise
+        ) {
+          nouvellePromoSnap = await transaction.get(nouveauPromoRef);
+          anciennePromoSnap = nouvellePromoSnap;
+        } else {
+          if (ancienPromoRef) {
+            anciennePromoSnap = await transaction.get(ancienPromoRef);
+          }
+
+          if (nouveauPromoRef) {
+            nouvellePromoSnap = await transaction.get(nouveauPromoRef);
+          }
+        }
+
+        // Vérifier le nouveau code demandé.
+        if (codePromoNormalise) {
+          if (!nouvellePromoSnap || !nouvellePromoSnap.exists) {
+            return {
+              ok: false,
+              status: 400,
+              error: 'CODE_PROMO_INVALIDE',
+              message: 'Ce code promo est invalide.'
+            };
+          }
+
+          const promoCourante = nouvellePromoSnap.data();
+
+          if (
+            promoCourante.isActive !== true ||
+            promoCourante.status === 'used' ||
+            promoCourante.status === 'disabled' ||
+            promoCourante.usedAt ||
+            promoCourante.usedByUid
+          ) {
+            return {
+              ok: false,
+              status: 409,
+              error: 'CODE_PROMO_INDISPONIBLE',
+              message: 'Ce code promo n’est plus disponible.'
+            };
+          }
+
+          if (promoCourante.expiresAt) {
+            const expirationPromo = promoCourante.expiresAt.toDate
+              ? promoCourante.expiresAt.toDate()
+              : new Date(promoCourante.expiresAt);
+
+            if (
+              Number.isNaN(expirationPromo.getTime()) ||
+              expirationPromo.getTime() < Date.now()
+            ) {
+              return {
+                ok: false,
+                status: 400,
+                error: 'CODE_PROMO_EXPIRE',
+                message: 'Ce code promo est expiré.'
+              };
+            }
+          }
+
+          if (Number(promoCourante.reduction) !== reductionPromo) {
+            return {
+              ok: false,
+              status: 409,
+              error: 'REDUCTION_PROMO_MODIFIEE',
+              message: 'La réduction de ce code a changé. Veuillez réessayer.'
+            };
+          }
+
+          const promoDejaReserve =
+            promoCourante.status === 'reserved' ||
+            !!promoCourante.reservedByUid ||
+            !!promoCourante.reservedCommandeId ||
+            !!promoCourante.reservedAttemptId ||
+            !!promoCourante.reservedPaymentIntentId;
+
+          const reservationPrecedenteCorrespond =
+            previousStatus === 'created' &&
+            String(promoCourante.reservedByUid || '') === req.uid &&
+            String(promoCourante.reservedCommandeId || '') === commandeRef.id &&
+            String(promoCourante.reservedAttemptId || '') ===
+              String(previousAttempt.attemptId || '');
+
+          if (promoDejaReserve && !reservationPrecedenteCorrespond) {
+            return {
+              ok: false,
+              status: 409,
+              error: 'CODE_PROMO_DEJA_RESERVE',
+              message: 'Ce code promo est déjà réservé par un autre paiement.'
+            };
+          }
+        }
+
+        // Libérer l'ancien code uniquement si sa réservation appartient
+        // bien à cette commande et à la tentative précédemment annulée.
+        const anciennePromo = anciennePromoSnap?.exists
+          ? anciennePromoSnap.data()
+          : null;
+
+        const ancienneReservationCorrespond =
+          previousStatus === 'created' &&
+          anciennePromo &&
+          String(anciennePromo.reservedByUid || '') === req.uid &&
+          String(anciennePromo.reservedCommandeId || '') === commandeRef.id &&
+          String(anciennePromo.reservedAttemptId || '') ===
+            String(previousAttempt.attemptId || '');
+
+        if (
+          ancienPromoRef &&
+          ancienCodePromoTransaction !== codePromoNormalise &&
+          ancienneReservationCorrespond
+        ) {
+          transaction.update(ancienPromoRef, {
+            status: 'active',
+            isActive: true,
+            reservedByUid: null,
+            reservedCommandeId: null,
+            reservedAttemptId: null,
+            reservedPaymentIntentId: null,
+            reservedAt: null,
+            updatedAt: new Date()
+          });
+        }
+
+        // Réserver le nouveau code pour cette tentative.
+        if (codePromoNormalise) {
+          transaction.update(nouveauPromoRef, {
+            status: 'reserved',
+            reservedByUid: req.uid,
+            reservedCommandeId: commandeRef.id,
+            reservedAttemptId: attemptId,
+            reservedPaymentIntentId: null,
+            reservedAt: new Date(),
+            updatedAt: new Date()
+          });
+        }
+
         const maintenant = new Date();
 
         transaction.update(commandeRef, {
+
           paymentCreationAttempt: {
             attemptId,
             idempotencyKey,
@@ -1995,11 +2505,46 @@ if (latest.statut === 'payée') {
   return { ok: false };
 }
 
+
         if (attempt.status !== 'creating') {
           return { ok: false };
         }
 
+        // Lier le code promo au PaymentIntent réellement créé par Stripe.
+        // Toutes les lectures Firestore sont faites avant les écritures.
+        let promoReservationOk = true;
+
+        if (codePromoNormalise) {
+          const promoRef = db
+            .collection('promo_codes')
+            .doc(codePromoNormalise);
+
+          const promoSnap = await transaction.get(promoRef);
+
+          if (!promoSnap.exists) {
+            promoReservationOk = false;
+          } else {
+            const promo = promoSnap.data();
+
+            const reservationCorrespond =
+              promo.status === 'reserved' &&
+              String(promo.reservedByUid || '') === req.uid &&
+              String(promo.reservedCommandeId || '') === commandeRef.id &&
+              String(promo.reservedAttemptId || '') === attemptId;
+
+            if (reservationCorrespond) {
+              transaction.update(promoRef, {
+                reservedPaymentIntentId: paymentIntent.id,
+                updatedAt: new Date()
+              });
+            } else {
+              promoReservationOk = false;
+            }
+          }
+        }
+
         transaction.update(commandeRef, {
+
           stripePaymentIntentId: paymentIntent.id,
           montantRecalcule: recalcul.montantCents,
           detailFacturation: recalcul.detail,
@@ -2015,8 +2560,13 @@ if (latest.statut === 'payée') {
           updatedAt: new Date()
         });
 
-        return { ok: true, alreadyPaid: false };
+        return {
+          ok: true,
+          alreadyPaid: false,
+          promoReservationOk
+        };
       });
+
 
       if (!finalisation.ok) {
         console.error(
@@ -2030,6 +2580,61 @@ if (latest.statut === 'payée') {
           message: 'Le paiement doit être vérifié avant toute nouvelle tentative.'
         });
       }
+
+
+      // Une réservation promo non confirmée interdit de poursuivre le paiement.
+      if (finalisation.promoReservationOk === false) {
+        console.error(
+          'Anomalie de réservation promo :',
+          {
+            commandeId: commandeRef.id,
+            paymentIntentId: paymentIntent.id,
+            attemptId,
+            codePromo: codePromoNormalise
+          }
+        );
+
+        try {
+          const intentAnnule = await stripe.paymentIntents.cancel(
+            paymentIntent.id
+          );
+
+          if (intentAnnule.status !== 'canceled') {
+            console.error(
+              'Annulation du PaymentIntent non confirmée :',
+              intentAnnule.id,
+              intentAnnule.status
+            );
+
+            return res.status(409).json({
+              error: 'PROMO_RESERVATION_NON_CONFIRMEE',
+              message: 'La réservation du code promo n’a pas été confirmée. Le paiement ne peut pas continuer.'
+            });
+          }
+
+          console.log(
+            'PaymentIntent annulé après anomalie de réservation promo :',
+            intentAnnule.id
+          );
+
+        } catch (erreurAnnulation) {
+          console.error(
+            'Impossible de confirmer l’annulation après anomalie promo :',
+            erreurAnnulation
+          );
+
+          return res.status(409).json({
+            error: 'ANNULATION_PAYMENT_INTENT_NON_CONFIRMEE',
+            message: 'Le paiement est bloqué et doit être vérifié avant toute nouvelle tentative.'
+          });
+        }
+
+        return res.status(409).json({
+          error: 'PROMO_RESERVATION_NON_CONFIRMEE',
+          message: 'La réservation du code promo a échoué. Aucun paiement ne peut continuer.'
+        });
+      }
+
 
       console.log('✅ PaymentIntent enregistré:', {
         commandeId: commandeRef.id,
@@ -2046,7 +2651,7 @@ if (latest.statut === 'payée') {
       });
 
 
-      
+
     }
 
 
@@ -2130,7 +2735,7 @@ app.get('/admin/users', requireAdmin, async (req, res) => {
           );
         }
 
-       
+
 
         const contactEmail = String(
           profileData.email || ''
@@ -2500,6 +3105,7 @@ app.get('/admin/promos', requireAdmin, async (req, res) => {
   }
 });
 
+
 app.post('/admin/promos', requireAdmin, async (req, res) => {
   try {
     if (!db) {
@@ -2508,37 +3114,176 @@ app.post('/admin/promos', requireAdmin, async (req, res) => {
 
     const code = String(req.body?.code || '').trim().toUpperCase();
     const reduction = Number(req.body?.reduction);
-    const expiresAt = req.body?.expiresAt ? new Date(req.body.expiresAt) : null;
+    const expiresAt = req.body?.expiresAt
+      ? new Date(req.body.expiresAt)
+      : null;
 
     if (!code || code.length < 3 || code.length > 30) {
-      return res.status(400).json({ error: 'Code invalide (3 à 30 caractères)' });
+      return res.status(400).json({
+        error: 'Code invalide (3 à 30 caractères)'
+      });
     }
 
     if (!Number.isFinite(reduction) || reduction <= 0 || reduction >= 100) {
-      return res.status(400).json({ error: 'Réduction invalide (entre 1 et 99)' });
+      return res.status(400).json({
+        error: 'Réduction invalide (entre 1 et 99)'
+      });
     }
 
-    const existing = await db.collection('promo_codes').doc(code).get();
-    if (existing.exists) {
-      return res.status(409).json({ error: 'Ce code existe déjà' });
+    if (expiresAt && Number.isNaN(expiresAt.getTime())) {
+      return res.status(400).json({
+        error: 'Date d’expiration invalide'
+      });
     }
 
-    await db.collection('promo_codes').doc(code).set({
-      code,
-      reduction,
-      isActive: true,
-      expiresAt: expiresAt || null,
-      createdAt: new Date(),
-      createdBy: req.adminUid,
+    const docRef = db.collection('promo_codes').doc(code);
+
+    const created = await db.runTransaction(async (transaction) => {
+      const existing = await transaction.get(docRef);
+
+      if (existing.exists) {
+        return false;
+      }
+
+      transaction.create(docRef, {
+        code,
+        reduction,
+        isActive: true,
+        status: 'active',
+        expiresAt,
+        reservedByUid: null,
+        reservedCommandeId: null,
+        reservedAttemptId: null,
+        reservedPaymentIntentId: null,
+        reservedAt: null,
+        usedByUid: null,
+        usedCommandeId: null,
+        usedPaymentIntentId: null,
+        usedAt: null,
+        createdAt: new Date(),
+        createdBy: req.adminUid,
+      });
+
+      return true;
     });
 
+    if (!created) {
+      return res.status(409).json({
+        error: 'Ce code existe déjà. Supprimez-le manuellement avant de le recréer.'
+      });
+    }
+
     console.log(`[ADMIN] Code promo créé : ${code} (${reduction}%)`);
-    return res.json({ success: true, code, reduction });
+
+    return res.status(201).json({
+      success: true,
+      code,
+      reduction
+    });
+
   } catch (error) {
     console.error('[ADMIN] Erreur création promo:', error);
-    return res.status(500).json({ error: 'Impossible de créer le code promo' });
+
+    return res.status(500).json({
+      error: 'Impossible de créer le code promo'
+    });
   }
 });
+
+
+
+// =====================================================
+// 🔒 DÉSACTIVATION D'UN CODE PROMO (ADMIN)
+// =====================================================
+
+app.post('/admin/promos/:code/disable', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const code = String(req.params.code || '').trim().toUpperCase();
+
+    if (!code) {
+      return res.status(400).json({ error: 'Code requis' });
+    }
+
+    const docRef = db.collection('promo_codes').doc(code);
+
+    const result = await db.runTransaction(async (transaction) => {
+      const docSnap = await transaction.get(docRef);
+
+      if (!docSnap.exists) {
+        return 'not_found';
+      }
+
+      const promo = docSnap.data();
+
+      const estReserve =
+        promo.status === 'reserved' ||
+        !!promo.reservedByUid ||
+        !!promo.reservedCommandeId ||
+        !!promo.reservedAttemptId ||
+        !!promo.reservedPaymentIntentId;
+
+      if (estReserve) {
+        return 'reserved';
+      }
+
+      if (
+        promo.status === 'used' ||
+        promo.usedAt ||
+        promo.usedByUid
+      ) {
+        return 'used';
+      }
+
+      transaction.update(docRef, {
+        isActive: false,
+        status: 'disabled',
+        updatedAt: new Date(),
+      });
+
+      return 'disabled';
+    });
+
+    if (result === 'not_found') {
+      return res.status(404).json({ error: 'Code promo introuvable' });
+    }
+
+    if (result === 'reserved') {
+      return res.status(409).json({
+        error: 'Ce code est réservé à un paiement en cours.'
+      });
+    }
+
+    if (result === 'used') {
+      return res.status(409).json({
+        error: 'Ce code a déjà été utilisé.'
+      });
+    }
+
+    console.log(`[ADMIN] Code promo désactivé : ${code}`);
+
+    return res.json({
+      success: true,
+      code,
+      disabled: true
+    });
+
+  } catch (error) {
+    console.error('[ADMIN] Erreur désactivation promo:', error);
+
+    return res.status(500).json({
+      error: 'Impossible de désactiver le code promo'
+    });
+  }
+});
+
+
+// =====================================================
+// 🗑️ SUPPRESSION MANUELLE D'UN CODE PROMO (ADMIN)
+// =====================================================
 
 app.delete('/admin/promos/:code', requireAdmin, async (req, res) => {
   try {
@@ -2547,26 +3292,67 @@ app.delete('/admin/promos/:code', requireAdmin, async (req, res) => {
     }
 
     const code = String(req.params.code || '').trim().toUpperCase();
+
     if (!code) {
       return res.status(400).json({ error: 'Code requis' });
     }
 
     const docRef = db.collection('promo_codes').doc(code);
-    const docSnap = await docRef.get();
 
-    if (!docSnap.exists) {
-      return res.status(404).json({ error: 'Code promo introuvable' });
+    const result = await db.runTransaction(async (transaction) => {
+      const docSnap = await transaction.get(docRef);
+
+      if (!docSnap.exists) {
+        return 'not_found';
+      }
+
+      const promo = docSnap.data();
+
+      const estReserve =
+        promo.status === 'reserved' ||
+        !!promo.reservedByUid ||
+        !!promo.reservedCommandeId ||
+        !!promo.reservedAttemptId ||
+        !!promo.reservedPaymentIntentId;
+
+      if (estReserve) {
+        return 'reserved';
+      }
+
+      transaction.delete(docRef);
+
+      return 'deleted';
+    });
+
+    if (result === 'not_found') {
+      return res.status(404).json({
+        error: 'Code promo introuvable'
+      });
     }
 
-    await docRef.update({ isActive: false, disabledAt: new Date(), disabledBy: req.adminUid });
+    if (result === 'reserved') {
+      return res.status(409).json({
+        error: 'Impossible de supprimer ce code : un paiement est encore en cours.'
+      });
+    }
 
-    console.log(`[ADMIN] Code promo désactivé : ${code}`);
-    return res.json({ success: true, code });
+    console.log(`[ADMIN] Code promo supprimé définitivement : ${code}`);
+
+    return res.json({
+      success: true,
+      code,
+      deleted: true
+    });
+
   } catch (error) {
-    console.error('[ADMIN] Erreur désactivation promo:', error);
-    return res.status(500).json({ error: 'Impossible de désactiver le code promo' });
+    console.error('[ADMIN] Erreur suppression promo:', error);
+
+    return res.status(500).json({
+      error: 'Impossible de supprimer le code promo'
+    });
   }
 });
+
 
 // =====================================================
 // ⚡ GESTION DES VENTES FLASH (ADMIN)
