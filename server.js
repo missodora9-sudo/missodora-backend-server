@@ -253,6 +253,158 @@ if (
   console.log('✅ Stripe configuré');
 }
 
+// Simulateur Stripe local, actif seulement dans le mode test isolé.
+// Il ne remplace jamais un appel Stripe hors de cet environnement.
+const stripeSimule = isIsolatedTest && process.env.MISSODORA_STRIPE_SIMULE === 'emulator';
+const intentsSimules = new Map();
+
+function erreurStripeSimulee(type, code, statusCode) {
+  const error = new Error(code);
+  error.type = type;
+  error.code = code;
+  error.statusCode = statusCode;
+  error.raw = { statusCode };
+  return error;
+}
+
+// Libération uniquement si Stripe a répondu complètement qu'aucun
+// PaymentIntent n'a été créé :
+// - type StripeInvalidRequestError
+// - statut HTTP 400 à 499, sauf 408, 409 et 429
+// - aucun objet payment_intent
+// - code différent de idempotency_error
+// Timeout, réseau, 5xx, idempotency_error, rate limit, type absent
+// ou réponse incomplète : la réservation est conservée.
+function creationStripeDefinitivementAbsente(erreurStripe) {
+  if (!erreurStripe || typeof erreurStripe !== 'object') return false;
+  if (erreurStripe.payment_intent || erreurStripe.raw?.payment_intent) return false;
+  const type = erreurStripe.type;
+  const code = erreurStripe.code;
+  const statusCode = Number.isInteger(erreurStripe.statusCode)
+    ? erreurStripe.statusCode
+    : erreurStripe.raw?.statusCode;
+  if (type === 'StripeIdempotencyError' || code === 'idempotency_error') return false;
+  if (
+    type === 'StripeConnectionError'
+    || type === 'StripeAPIError'
+    || type === 'StripeRateLimitError'
+  ) {
+    return false;
+  }
+  if (type !== 'StripeInvalidRequestError') return false;
+  if (!Number.isInteger(statusCode) || statusCode < 400 || statusCode >= 500) return false;
+  if (statusCode === 408 || statusCode === 409 || statusCode === 429) return false;
+  return true;
+}
+
+function scenarioStripe(req) {
+  if (!stripeSimule) return null;
+  const valeur = String(req.headers['x-missodora-stripe-scenario'] || 'created');
+  const autorises = new Set([
+    'created',
+    'invalid_request',
+    'connection',
+    'timeout',
+    'reponse_perdue',
+    'idempotency',
+    'api_error',
+    'pause-avant-finalisation',
+    'lecture-annulee',
+    'lecture-processing',
+    'lecture-succeeded',
+    'lecture-devise-usd',
+    'lecture-uid-incorrect',
+    'lecture-commande-incorrecte',
+    'lecture-attempt-incorrect',
+  ]);
+  return autorises.has(valeur) ? valeur : 'created';
+}
+
+async function creerPaymentIntentStripe(params, idempotencyKey, scenario) {
+  if (!stripeSimule) {
+    return stripe.paymentIntents.create(params, { idempotencyKey });
+  }
+
+  if (scenario === 'invalid_request') {
+    throw erreurStripeSimulee('StripeInvalidRequestError', 'parameter_invalid_integer', 400);
+  }
+  if (scenario === 'idempotency') {
+    throw erreurStripeSimulee('StripeIdempotencyError', 'idempotency_error', 400);
+  }
+  if (scenario === 'api_error') {
+    throw erreurStripeSimulee('StripeAPIError', 'api_error', 500);
+  }
+
+  const id = `pi_sim_${params.metadata.attemptId}`;
+  if (scenario === 'reponse_perdue') {
+    intentsSimules.set(id, {
+      id,
+      amount: params.amount,
+      currency: params.currency,
+      status: 'requires_payment_method',
+      client_secret: `${id}_secret_sim`,
+      metadata: { ...params.metadata },
+      payment_method: null,
+      amount_received: 0,
+    });
+  }
+  if (scenario === 'connection' || scenario === 'timeout' || scenario === 'reponse_perdue') {
+    throw erreurStripeSimulee('StripeConnectionError', 'connection_error');
+  }
+
+  const intent = {
+    id,
+    amount: params.amount,
+    currency: params.currency,
+    status: 'requires_payment_method',
+    client_secret: `${id}_secret_sim`,
+    metadata: { ...params.metadata },
+    payment_method: null,
+    amount_received: 0,
+  };
+  intentsSimules.set(id, intent);
+  return intent;
+}
+
+function vuePaymentIntentSimule(intent, scenario) {
+  if (!scenario || scenario === 'created') return intent;
+  const copie = {
+    ...intent,
+    metadata: { ...(intent.metadata || {}) },
+  };
+  if (scenario === 'lecture-annulee') copie.status = 'canceled';
+  else if (scenario === 'lecture-processing') copie.status = 'processing';
+  else if (scenario === 'lecture-succeeded') copie.status = 'succeeded';
+  else if (scenario === 'lecture-devise-usd') copie.currency = 'usd';
+  else if (scenario === 'lecture-uid-incorrect') copie.metadata.uid = 'intrus';
+  else if (scenario === 'lecture-commande-incorrecte') copie.metadata.commandeId = 'autre-commande';
+  else if (scenario === 'lecture-attempt-incorrect') copie.metadata.attemptId = 'tentative-etrangere';
+  return copie;
+}
+
+async function lirePaymentIntentStripe(id, scenario) {
+  if (!stripeSimule) {
+    return stripe.paymentIntents.retrieve(id);
+  }
+  const intent = intentsSimules.get(id);
+  if (!intent) {
+    throw erreurStripeSimulee('StripeInvalidRequestError', 'resource_missing', 404);
+  }
+  return vuePaymentIntentSimule(intent, scenario);
+}
+
+async function annulerPaymentIntentStripe(id) {
+  if (!stripeSimule) {
+    return stripe.paymentIntents.cancel(id);
+  }
+  const intent = intentsSimules.get(id);
+  if (!intent) {
+    throw erreurStripeSimulee('StripeInvalidRequestError', 'resource_missing', 404);
+  }
+  intent.status = 'canceled';
+  return intent;
+}
+
 // =====================================================
 // 🚀 EXPRESS
 // =====================================================
@@ -415,6 +567,46 @@ if (
           )
         );
 
+        let flashDecision = null;
+        let flashReservationRef = null;
+        let flashCampagneRef = null;
+        if (tentative.flashCampaignId) {
+          flashReservationRef = db.collection('flash_sale_reservations').doc(attemptId);
+          const flashReservationSnap = await transaction.get(flashReservationRef);
+          const flashReservation = flashReservationSnap.exists
+            ? flashReservationSnap.data()
+            : null;
+          if (flashReservation?.campaignId) {
+            flashCampagneRef = db.collection('flash_sale_campaigns').doc(
+              String(flashReservation.campaignId)
+            );
+          }
+          const flashCampagneSnap = flashCampagneRef
+            ? await transaction.get(flashCampagneRef)
+            : null;
+          flashDecision = deciderLiberationFlash({
+            reservation: flashReservation,
+            campagne: flashCampagneSnap?.exists ? flashCampagneSnap.data() : null,
+            uid,
+            commandeId,
+            attemptId,
+            paymentIntentId: paymentIntent.id,
+            montantIntent: Number(paymentIntent.amount),
+            currency: paymentIntent.currency,
+          });
+          if (flashDecision.action === 'refuser') {
+            transaction.create(eventRef, {
+              status: 'rejected',
+              reason: flashDecision.reason,
+              commandeId,
+              attemptId,
+              paymentIntentId: paymentIntent.id,
+              createdAt: new Date()
+            });
+            return { released: false };
+          }
+        }
+
         if (reservationCorrespond) {
           transaction.update(promoRef, {
             status: 'active',
@@ -426,6 +618,19 @@ if (
             reservedPaymentIntentId: null,
             reservedAt: null,
 
+            updatedAt: new Date()
+          });
+        }
+
+        if (flashDecision?.action === 'liberer' && flashCampagneRef && flashReservationRef) {
+          transaction.update(flashCampagneRef, {
+            produitsDetail: flashDecision.produitsDetail,
+            updatedAt: new Date()
+          });
+          transaction.update(flashReservationRef, {
+            status: 'released',
+            paymentIntentId: paymentIntent.id,
+            releasedAt: new Date(),
             updatedAt: new Date()
           });
         }
@@ -611,6 +816,63 @@ const promoReservationCorrespond = Boolean(
     String(promo.reservedPaymentIntentId) === paymentIntent.id
   )
 );
+
+      let flashDecision = null;
+      let flashReservationRef = null;
+      let flashCampagneRef = null;
+      if (tentative?.flashCampaignId && attemptId) {
+        flashReservationRef = db.collection('flash_sale_reservations').doc(attemptId);
+        const flashReservationSnap = await transaction.get(flashReservationRef);
+        const flashReservation = flashReservationSnap.exists
+          ? flashReservationSnap.data()
+          : null;
+        if (flashReservation?.campaignId) {
+          flashCampagneRef = db.collection('flash_sale_campaigns').doc(
+            String(flashReservation.campaignId)
+          );
+        }
+        const flashCampagneSnap = flashCampagneRef
+          ? await transaction.get(flashCampagneRef)
+          : null;
+        flashDecision = deciderConsommationFlash({
+          reservation: flashReservation,
+          campagne: flashCampagneSnap?.exists ? flashCampagneSnap.data() : null,
+          uid,
+          commandeId,
+          attemptId,
+          paymentIntentId: paymentIntent.id,
+          montantRecu,
+          currency: paymentIntent.currency,
+        });
+        if (flashDecision.action === 'refuser') {
+          transaction.create(eventRef, {
+            status: 'rejected',
+            reason: flashDecision.reason,
+            commandeId,
+            attemptId,
+            paymentIntentId: paymentIntent.id,
+            createdAt: new Date()
+          });
+          return;
+        }
+      }
+
+      const appliquerConsommationFlash = () => {
+        if (flashDecision?.action !== 'consommer' || !flashCampagneRef || !flashReservationRef) {
+          return;
+        }
+        transaction.update(flashCampagneRef, {
+          produitsDetail: flashDecision.produitsDetail,
+          updatedAt: new Date()
+        });
+        transaction.update(flashReservationRef, {
+          status: 'consumed',
+          paymentIntentId: paymentIntent.id,
+          consumedAt: new Date(),
+          updatedAt: new Date()
+        });
+      };
+
       // Consommation définitive du code promo après confirmation Stripe.
       // Le code n'est marqué utilisé que si sa réservation correspond
       // exactement à cette commande et à cette tentative.
@@ -652,6 +914,7 @@ if (commande.statut === 'payée') {
 
     if (memePaymentIntent) {
     marquerPromoCommeUtilise();
+    appliquerConsommationFlash();
   }
   if (memePaymentIntent && attemptId) {
     transaction.update(commandeRef, {
@@ -709,6 +972,7 @@ if (commande.statut === 'payée') {
         };
       }
 	        marquerPromoCommeUtilise();
+      appliquerConsommationFlash();
 
       transaction.update(commandeRef, miseAJour);
 
@@ -1534,6 +1798,16 @@ app.post('/verify-promo', async (req, res) => {
 // Index produitsData pour le recalcul serveur (source de vérité des prix)
 const { produitsParMarque } = require('./data/produitsData');
 const { prixParContenance } = require('./data/prixParContenance.cjs');
+const {
+  articleRevendiqueFlash,
+  centimesPrixFlash,
+  verifierCampagnePayable,
+  trouverLigneCampagne,
+  preparerReservationFlash,
+  reservationCompatibleAvecPaiement,
+  deciderConsommationFlash,
+  deciderLiberationFlash,
+} = require('./flashCampaigns');
 const ALL_PRODUCTS = Object.values(produitsParMarque).flat();
 const PRODUCT_BY_ID = new Map(ALL_PRODUCTS.map((p) => [String(p.id), p]));
 
@@ -1561,46 +1835,30 @@ function estStatutPayable(statut) {
   );
 }
 
+function erreurMontant(status, code, message) {
+  const error = new Error(message);
+  error.status = status;
+  error.code = code;
+  return error;
+}
+
 // Recalcul serveur du montant d'une commande.
-// Retourne { montantCents, detail } ou lève une erreur avec { status, code, message }.
+// Le prix flash vient uniquement de la campagne canonique.
+// Une commande sans revendication flash ne lit aucune campagne.
+// Retourne { montantCents, detail, reduction, flash }.
 async function recalculerMontantCommande(commande) {
   const articles = Array.isArray(commande.articles) ? commande.articles : [];
   if (articles.length === 0) {
-    const e = new Error('Commande sans article');
-    e.status = 400; e.code = 'COMMANDE_VIDE';
-    throw e;
-  }
-
-  // Charger la vente flash active (si elle existe)
-  let flashSale = null;
-  try {
-    const flashSnap = await db.collection('flash_sales').doc('active_sale').get();
-    if (flashSnap.exists) flashSale = flashSnap.data();
-  } catch (_) {}
-
-  const flashActive =
-    flashSale &&
-    Number.isFinite(flashSale.endTimestamp) &&
-    flashSale.endTimestamp > Date.now() &&
-    Number(flashSale.stockLeft || 0) > 0 &&
-    Array.isArray(flashSale.produitsDetail);
-
-  const flashParProductId = new Map();
-  if (flashActive) {
-    for (const p of flashSale.produitsDetail) {
-      flashParProductId.set(String(p.productId), p);
-    }
+    throw erreurMontant(400, 'COMMANDE_VIDE', 'Commande sans article');
   }
 
   let totalCents = 0;
   const detail = [];
+  const revendications = [];
 
    for (const article of articles) {
     if (!article || typeof article !== 'object' || Array.isArray(article)) {
-      const e = new Error('Article invalide');
-      e.status = 400;
-      e.code = 'ARTICLE_INVALIDE';
-      throw e;
+      throw erreurMontant(400, 'ARTICLE_INVALIDE', 'Article invalide');
     }
 
     const productIdBrut = String(article.productId || article.id || '').trim();
@@ -1615,10 +1873,7 @@ const quantite =
     : NaN;
 
     if (!Number.isSafeInteger(quantite) || quantite < 1) {
-      const e = new Error('Quantité invalide');
-      e.status = 400;
-      e.code = 'QUANTITE_INVALIDE';
-      throw e;
+      throw erreurMontant(400, 'QUANTITE_INVALIDE', 'Quantité invalide');
     }
 
     const contenance =
@@ -1627,23 +1882,16 @@ const quantite =
     : '';
 
 if (!contenance) {
-  const e = new Error(`Contenance absente pour le produit ${productId}`);
-  e.status = 400;
-  e.code = 'CONTENANCE_MANQUANTE';
-  throw e;
+  throw erreurMontant(400, 'CONTENANCE_MANQUANTE', `Contenance absente pour le produit ${productId}`);
 }
 
     if (!productId) {
-      const e = new Error(`Article sans productId: ${JSON.stringify(article)}`);
-      e.status = 400; e.code = 'ARTICLE_INVALIDE';
-      throw e;
+      throw erreurMontant(400, 'ARTICLE_INVALIDE', `Article sans productId: ${JSON.stringify(article)}`);
     }
 
     const prod = PRODUCT_BY_ID.get(productId);
     if (!prod) {
-      const e = new Error(`Produit inconnu: ${productId}`);
-      e.status = 400; e.code = 'PRODUIT_INCONNU';
-      throw e;
+      throw erreurMontant(400, 'PRODUIT_INCONNU', `Produit inconnu: ${productId}`);
     }
 
         // Prix de référence : exclusivement depuis la grille tarifaire serveur
@@ -1653,50 +1901,39 @@ if (
   !grilleProduit ||
   !Object.prototype.hasOwnProperty.call(grilleProduit, contenance)
 ) {
-  const e = new Error(`Contenance non tarifée pour ${productId} (${contenance})`);
-  e.status = 400;
-  e.code = 'CONTENANCE_NON_TARIFEE';
-  throw e;
+  throw erreurMontant(400, 'CONTENANCE_NON_TARIFEE', `Contenance non tarifée pour ${productId} (${contenance})`);
 }
 
 const prixNormal = Number(grilleProduit[contenance]);
 
 if (!Number.isFinite(prixNormal) || prixNormal <= 0) {
-  const e = new Error(`Prix invalide pour ${productId} (${contenance})`);
-  e.status = 500;
-  e.code = 'PRIX_INVALIDE';
-  throw e;
+  throw erreurMontant(500, 'PRIX_INVALIDE', `Prix invalide pour ${productId} (${contenance})`);
 }
 
-    // Prix appliqué : flash si éligible, sinon normal
-    let prixUnitaire = prixNormal;
-    let source = 'normal';
-
-    const flash = flashParProductId.get(productId);
-    if (article.estVenteFlash === true && flash) {
-      const prixFlash = Number(flash.prixFlash);
-      if (Number.isFinite(prixFlash) && prixFlash > 0 && prixFlash < prixNormal) {
-        prixUnitaire = prixFlash;
-        source = 'flash';
-      }
+    if (articleRevendiqueFlash(article)) {
+      revendications.push({
+        article,
+        productId,
+        contenance,
+        quantite,
+        prixNormal,
+        nom: prod.nom,
+      });
+      continue;
     }
 
+    const prixUnitaire = prixNormal;
+    const source = 'normal';
     const sousTotalCents = Math.round(prixUnitaire * quantite * 100);
 
 if (!Number.isSafeInteger(sousTotalCents) || sousTotalCents <= 0) {
-  const e = new Error('Sous-total invalide');
-  e.status = 400;
-  e.code = 'MONTANT_ARTICLE_INVALIDE';
-  throw e;
+  throw erreurMontant(400, 'MONTANT_ARTICLE_INVALIDE', 'Sous-total invalide');
 }
 
 totalCents += sousTotalCents;
 
 if (!Number.isSafeInteger(totalCents)) {
-  const e = new Error('Total de commande invalide');
-  e.status = 400;
-  e.code = 'MONTANT_COMMANDE_INVALIDE';
-  throw e;
+  throw erreurMontant(400, 'MONTANT_COMMANDE_INVALIDE', 'Total de commande invalide');
 }
 
     detail.push({
@@ -1711,6 +1948,118 @@ if (!Number.isSafeInteger(totalCents)) {
     });
   }
 
+  let flash = null;
+
+  if (revendications.length > 0) {
+    const identifiants = new Set(
+      revendications.map((ligne) => String(ligne.article.campaignId || '').trim())
+    );
+    if (identifiants.size !== 1 || identifiants.has('')) {
+      throw erreurMontant(
+        identifiants.has('') ? 400 : 409,
+        identifiants.has('') ? 'CAMPAGNE_FLASH_REQUISE' : 'CAMPAGNES_FLASH_MULTIPLES',
+        identifiants.has('')
+          ? 'La campagne flash est obligatoire pour cet article.'
+          : 'Un paiement ne peut contenir qu’une seule campagne flash.'
+      );
+    }
+
+    const campaignId = [...identifiants][0];
+    const campagneSnap = await db.collection('flash_sale_campaigns').doc(campaignId).get();
+    if (!campagneSnap.exists) {
+      throw erreurMontant(404, 'CAMPAGNE_INTROUVABLE', 'Campagne flash introuvable.');
+    }
+    const campagne = campagneSnap.data();
+    try {
+      verifierCampagnePayable(campagne, Date.now());
+    } catch (error) {
+      throw erreurMontant(error.status || 409, error.code || 'CAMPAGNE_NON_PAYABLE', error.message);
+    }
+
+    const agregats = new Map();
+    for (const revendication of revendications) {
+      const ligneCampagne = trouverLigneCampagne(
+        campagne.produitsDetail,
+        revendication.productId,
+        revendication.contenance
+      );
+      if (!ligneCampagne) {
+        throw erreurMontant(409, 'LIGNE_FLASH_ABSENTE', 'Le produit ne fait pas partie de la campagne.');
+      }
+      let prixFlashCents;
+      try {
+        prixFlashCents = centimesPrixFlash(ligneCampagne);
+      } catch (error) {
+        throw erreurMontant(error.status || 409, error.code || 'PRIX_FLASH_INVALIDE', error.message);
+      }
+      if (prixFlashCents >= Math.round(revendication.prixNormal * 100)) {
+        throw erreurMontant(409, 'PRIX_FLASH_INVALIDE', 'Le prix flash de la campagne est invalide.');
+      }
+      if (Object.prototype.hasOwnProperty.call(revendication.article, 'prixFlash')) {
+        const prixClient = revendication.article.prixFlash;
+        const centimesClient = typeof prixClient === 'number'
+          ? Math.round(prixClient * 100)
+          : NaN;
+        const ecart = typeof prixClient === 'number' ? Math.abs(prixClient * 100 - prixFlashCents) : Infinity;
+        if (!Number.isFinite(prixClient) || centimesClient !== prixFlashCents || ecart > 1e-6) {
+          throw erreurMontant(
+            409,
+            'PRIX_FLASH_FALSIFIE',
+            'Le prix flash envoyé ne correspond pas à la campagne.'
+          );
+        }
+      }
+
+      const cle = `${revendication.productId}::${revendication.contenance}`;
+      const deja = agregats.get(cle);
+      if (deja) {
+        deja.quantite += revendication.quantite;
+      } else {
+        agregats.set(cle, {
+          productId: revendication.productId,
+          contenance: revendication.contenance,
+          quantite: revendication.quantite,
+          prixFlashCents,
+          prixNormal: revendication.prixNormal,
+          nom: revendication.nom,
+        });
+      }
+    }
+
+    const lignes = [...agregats.values()];
+    for (const ligne of lignes) {
+      const sousTotalCents = ligne.prixFlashCents * ligne.quantite;
+      if (!Number.isSafeInteger(sousTotalCents) || sousTotalCents <= 0) {
+        throw erreurMontant(400, 'MONTANT_ARTICLE_INVALIDE', 'Sous-total invalide');
+      }
+      totalCents += sousTotalCents;
+      if (!Number.isSafeInteger(totalCents)) {
+        throw erreurMontant(400, 'MONTANT_COMMANDE_INVALIDE', 'Total de commande invalide');
+      }
+      detail.push({
+        productId: ligne.productId,
+        nom: ligne.nom,
+        contenance: ligne.contenance,
+        quantite: ligne.quantite,
+        prixNormal: ligne.prixNormal,
+        prixUnitaire: ligne.prixFlashCents / 100,
+        source: 'flash',
+        campaignId,
+        sousTotalCents,
+      });
+    }
+
+    flash = {
+      campaignId,
+      lignes: lignes.map((ligne) => ({
+        productId: ligne.productId,
+        contenance: ligne.contenance,
+        quantite: ligne.quantite,
+        prixFlashCents: ligne.prixFlashCents,
+      })),
+    };
+  }
+
   // Appliquer la réduction promo (si la commande en a une)
   const reduction = Number(commande.reductionAppliquee || 0);
   if (Number.isFinite(reduction) && reduction > 0 && reduction < 100) {
@@ -1723,7 +2072,7 @@ if (!Number.isSafeInteger(totalCents)) {
     throw e;
   }
 
-  return { montantCents: totalCents, detail, reduction };
+  return { montantCents: totalCents, detail, reduction, flash };
 }
 
 app.post('/create-payment-intent', requireUser, async (req, res) => {
@@ -1943,9 +2292,13 @@ if (!commandeId || typeof commandeId !== 'string' || !commandeId.trim()) {
 // 🔐 VÉRIFIER ET RÉUTILISER LE PAYMENTINTENT EXISTANT
 // =====================================================
 
+let annulationStripeConfirmee = false;
+let paymentIntentAnnuleId = null;
+
 if (commande.stripePaymentIntentId) {
-  const ancienIntent = await stripe.paymentIntents.retrieve(
-    commande.stripePaymentIntentId
+  const ancienIntent = await lirePaymentIntentStripe(
+    commande.stripePaymentIntentId,
+    scenarioStripe(req)
   );
 
   // Vérifier l'identité de la commande et du client
@@ -1967,11 +2320,18 @@ if (commande.stripePaymentIntentId) {
   const attemptIdFirestore = String(tentativePaiement?.attemptId || '');
 
   if (attemptIdStripe) {
+    const statutTentative = String(tentativePaiement?.status || '');
+    const repriseApresAnnulationConfirmee =
+      ancienIntent.status === 'canceled' &&
+      statutTentative === 'canceled';
     if (
       !tentativePaiement ||
       attemptIdFirestore !== attemptIdStripe ||
       String(tentativePaiement.paymentIntentId || '') !== ancienIntent.id ||
-      String(tentativePaiement.status || '') !== 'created' ||
+      (
+        statutTentative !== 'created' &&
+        !repriseApresAnnulationConfirmee
+      ) ||
       Number(tentativePaiement.amountCents) !== ancienIntent.amount ||
       commande.paymentCreationLock
     ) {
@@ -2018,13 +2378,41 @@ const memeCodePromo =
   ancienCodePromo === codePromoNormalise &&
   ancienneReduction === reductionPromo;
 
-const parametresPaiementIdentiques =
+let parametresPaiementIdentiques =
   ancienIntent.amount === recalcul.montantCents &&
   memeCodePromo;
 
+if (parametresPaiementIdentiques && recalcul.flash) {
+  const reservationExistante = await db
+    .collection('flash_sale_reservations')
+    .doc(attemptIdFirestore)
+    .get();
+  const compatible = reservationCompatibleAvecPaiement(
+    reservationExistante.exists ? reservationExistante.data() : null,
+    {
+      uid: req.uid,
+      commandeId: commandeRef.id,
+      attemptId: attemptIdFirestore,
+      campaignId: recalcul.flash.campaignId,
+      paymentIntentId: ancienIntent.id,
+      montantCents: recalcul.montantCents,
+      lignes: recalcul.flash.lignes,
+    }
+  );
+  if (!compatible) {
+    parametresPaiementIdentiques = false;
+  }
+} else if (recalcul.flash && !attemptIdStripe) {
+  return res.status(409).json({
+    error: 'RESERVATION_FLASH_ABSENTE',
+    message: 'Le paiement flash précédent n’a pas de réservation de quota.'
+  });
+}
+
 // Un PaymentIntent annulé peut toujours être remplacé.
 if (ancienIntent.status === 'canceled') {
-  // On continue vers la création d'une nouvelle tentative.
+  annulationStripeConfirmee = true;
+  paymentIntentAnnuleId = ancienIntent.id;
 } else if (!parametresPaiementIdentiques) {
 
   // Annulation uniquement si aucun moyen de paiement n'est associé
@@ -2041,7 +2429,7 @@ if (ancienIntent.status === 'canceled') {
       nouveauCodePromo: codePromoNormalise
     });
 
-    const intentAnnule = await stripe.paymentIntents.cancel(
+    const intentAnnule = await annulerPaymentIntentStripe(
   ancienIntent.id
 );
 
@@ -2052,6 +2440,8 @@ if (intentAnnule.status !== 'canceled') {
   });
 }
 
+annulationStripeConfirmee = true;
+paymentIntentAnnuleId = intentAnnule.id;
 console.log('Ancien PaymentIntent annulé et confirmé :', intentAnnule.id);
 
   } else {
@@ -2260,6 +2650,74 @@ const attemptId = crypto.randomUUID();
           }
         }
 
+        const ancienneReservationRef = previousAttempt.flashCampaignId
+          ? db.collection('flash_sale_reservations').doc(String(previousAttempt.attemptId))
+          : null;
+        const nouvelleReservationRef = recalcul.flash
+          ? db.collection('flash_sale_reservations').doc(attemptId)
+          : null;
+        const nouvelleCampagneRef = recalcul.flash
+          ? db.collection('flash_sale_campaigns').doc(recalcul.flash.campaignId)
+          : null;
+
+        let ancienneReservationSnap = null;
+        let nouvelleReservationSnap = null;
+        let nouvelleCampagneSnap = null;
+        let ancienneCampagneSnap = null;
+
+        if (ancienneReservationRef) {
+          ancienneReservationSnap = await transaction.get(ancienneReservationRef);
+        }
+        if (nouvelleReservationRef) {
+          nouvelleReservationSnap = nouvelleReservationRef.path === ancienneReservationRef?.path
+            ? ancienneReservationSnap
+            : await transaction.get(nouvelleReservationRef);
+        }
+        if (nouvelleCampagneRef) {
+          nouvelleCampagneSnap = await transaction.get(nouvelleCampagneRef);
+        }
+
+        const ancienneCampagneId = ancienneReservationSnap?.exists
+          ? String(ancienneReservationSnap.data().campaignId || '')
+          : '';
+        if (
+          ancienneCampagneId
+          && ancienneCampagneId !== (recalcul.flash ? recalcul.flash.campaignId : '')
+        ) {
+          ancienneCampagneSnap = await transaction.get(
+            db.collection('flash_sale_campaigns').doc(ancienneCampagneId)
+          );
+        } else if (ancienneCampagneId) {
+          ancienneCampagneSnap = nouvelleCampagneSnap;
+        }
+
+        const planFlash = (
+          recalcul.flash || previousAttempt.flashCampaignId
+        )
+          ? preparerReservationFlash({
+            flash: recalcul.flash,
+            campagneNouvelle: nouvelleCampagneSnap?.exists ? nouvelleCampagneSnap.data() : null,
+            nouvelleReservationExiste: Boolean(nouvelleReservationSnap?.exists),
+            ancienneReservation: ancienneReservationSnap?.exists ? ancienneReservationSnap.data() : null,
+            campagneAncienne: ancienneCampagneSnap?.exists ? ancienneCampagneSnap.data() : null,
+            annulationConfirmee: annulationStripeConfirmee,
+            paymentIntentAnnuleId,
+            previousAttempt,
+            uid: req.uid,
+            commandeId: commandeRef.id,
+            maintenantMs: Date.now(),
+          })
+          : { ok: true, campagnes: [], liberer: false, creer: false };
+
+        if (!planFlash.ok) {
+          return {
+            ok: false,
+            status: planFlash.status || 409,
+            error: planFlash.error,
+            message: planFlash.message,
+          };
+        }
+
         // Vérifier le nouveau code demandé.
         if (codePromoNormalise) {
           if (!nouvellePromoSnap || !nouvellePromoSnap.exists) {
@@ -2322,8 +2780,10 @@ const attemptId = crypto.randomUUID();
             !!promoCourante.reservedAttemptId ||
             !!promoCourante.reservedPaymentIntentId;
 
+          const reprisePromoAnnulee =
+            previousStatus === 'canceled' && annulationStripeConfirmee === true;
           const reservationPrecedenteCorrespond =
-            previousStatus === 'created' &&
+            (previousStatus === 'created' || reprisePromoAnnulee) &&
             String(promoCourante.reservedByUid || '') === req.uid &&
             String(promoCourante.reservedCommandeId || '') === commandeRef.id &&
             String(promoCourante.reservedAttemptId || '') ===
@@ -2346,8 +2806,12 @@ const attemptId = crypto.randomUUID();
           : null;
 
         const ancienneReservationCorrespond =
-          previousStatus === 'created' &&
+          (
+            previousStatus === 'created' ||
+            (previousStatus === 'canceled' && annulationStripeConfirmee === true)
+          ) &&
           anciennePromo &&
+          anciennePromo.status === 'reserved' &&
           String(anciennePromo.reservedByUid || '') === req.uid &&
           String(anciennePromo.reservedCommandeId || '') === commandeRef.id &&
           String(anciennePromo.reservedAttemptId || '') ===
@@ -2385,9 +2849,42 @@ const attemptId = crypto.randomUUID();
 
         const maintenant = new Date();
 
-        transaction.update(commandeRef, {
+        for (const maj of planFlash.campagnes || []) {
+          transaction.update(
+            db.collection('flash_sale_campaigns').doc(maj.campaignId),
+            {
+              produitsDetail: maj.produitsDetail,
+              updatedAt: maintenant,
+            }
+          );
+        }
 
-          paymentCreationAttempt: {
+        if (planFlash.liberer && ancienneReservationRef) {
+          transaction.update(ancienneReservationRef, {
+            status: 'released',
+            paymentIntentId: paymentIntentAnnuleId,
+            releasedAt: maintenant,
+            updatedAt: maintenant,
+          });
+        }
+
+        if (planFlash.creer && nouvelleReservationRef) {
+          transaction.create(nouvelleReservationRef, {
+            uid: req.uid,
+            commandeId: commandeRef.id,
+            attemptId,
+            campaignId: recalcul.flash.campaignId,
+            paymentIntentId: null,
+            montantCents: recalcul.montantCents,
+            currency: 'eur',
+            lignes: recalcul.flash.lignes,
+            status: 'reserved',
+            createdAt: maintenant,
+            updatedAt: maintenant,
+          });
+        }
+
+        const tentativeCreation = {
             attemptId,
             idempotencyKey,
             amountCents: recalcul.montantCents,
@@ -2396,7 +2893,14 @@ const attemptId = crypto.randomUUID();
             status: 'creating',
             createdAt: maintenant,
             updatedAt: maintenant
-          },
+        };
+        if (recalcul.flash) {
+          tentativeCreation.flashCampaignId = recalcul.flash.campaignId;
+        }
+
+        transaction.update(commandeRef, {
+
+          paymentCreationAttempt: tentativeCreation,
           paymentCreationLock: {
             attemptId,
             createdAt: maintenant,
@@ -2421,9 +2925,10 @@ const attemptId = crypto.randomUUID();
 
       // 2. La réservation est enregistrée : on peut appeler Stripe.
       let paymentIntent;
+      const scenarioPaiement = scenarioStripe(req);
 
       try {
-        paymentIntent = await stripe.paymentIntents.create({
+        paymentIntent = await creerPaymentIntentStripe({
           amount: recalcul.montantCents,
           currency: 'eur',
           automatic_payment_methods: { enabled: true },
@@ -2433,15 +2938,28 @@ const attemptId = crypto.randomUUID();
             attemptId,
             integration_check: 'accept_a_payment'
           }
-        }, {
-          idempotencyKey
-        });
+        }, idempotencyKey, scenarioPaiement);
       } catch (stripeError) {
-        // En cas d'erreur, on considère le résultat comme incertain :
-        // Stripe peut avoir reçu la demande malgré une réponse perdue.
+        // Une réservation n'est libérée que si Stripe prouve qu'aucun
+        // PaymentIntent n'existe pas. Tout résultat ambigu reste réservé.
+        const liberationDefinitive = Boolean(
+          recalcul.flash && creationStripeDefinitivementAbsente(stripeError)
+        );
         try {
           await db.runTransaction(async (transaction) => {
             const snap = await transaction.get(commandeRef);
+            const reservationRef = db.collection('flash_sale_reservations').doc(attemptId);
+            const reservationSnap = recalcul.flash
+              ? await transaction.get(reservationRef)
+              : null;
+            const campagneRef = reservationSnap?.exists
+              ? db.collection('flash_sale_campaigns').doc(
+                String(reservationSnap.data().campaignId || '')
+              )
+              : null;
+            const campagneSnap = campagneRef
+              ? await transaction.get(campagneRef)
+              : null;
 
             if (!snap.exists) return;
 
@@ -2455,14 +2973,89 @@ const attemptId = crypto.randomUUID();
               return;
             }
 
+            if (!liberationDefinitive) {
+              transaction.update(commandeRef, {
+                paymentCreationAttempt: {
+                  ...attempt,
+                  status: 'uncertain',
+                  updatedAt: new Date(),
+                  errorCode: String(
+                    stripeError.code || stripeError.type || 'STRIPE_REQUEST_UNCERTAIN'
+                  ).slice(0, 80)
+                },
+                paymentCreationLock: FieldValue.delete(),
+                updatedAt: new Date()
+              });
+              return;
+            }
+
+            const reservation = reservationSnap?.exists ? reservationSnap.data() : null;
+            if (
+              !reservation
+              || reservation.status !== 'reserved'
+              || String(reservation.attemptId || '') !== attemptId
+              || String(reservation.uid || '') !== req.uid
+              || String(reservation.commandeId || '') !== commandeRef.id
+            ) {
+              transaction.update(commandeRef, {
+                paymentCreationAttempt: {
+                  ...attempt,
+                  status: 'uncertain',
+                  updatedAt: new Date(),
+                  errorCode: 'RESERVATION_FLASH_A_VERIFIER'
+                },
+                paymentCreationLock: FieldValue.delete(),
+                updatedAt: new Date()
+              });
+              return;
+            }
+
+            const decision = deciderLiberationFlash({
+              reservation,
+              campagne: campagneSnap?.exists ? campagneSnap.data() : null,
+              uid: req.uid,
+              commandeId: commandeRef.id,
+              attemptId,
+              paymentIntentId: reservation.paymentIntentId || '',
+              montantIntent: reservation.montantCents,
+              currency: 'eur',
+            });
+
+            if (decision.action !== 'liberer') {
+              console.error('Libération flash refusée après refus Stripe :', {
+                commandeId: commandeRef.id,
+                attemptId,
+                reason: decision.reason || null,
+              });
+              transaction.update(commandeRef, {
+                paymentCreationAttempt: {
+                  ...attempt,
+                  status: 'uncertain',
+                  updatedAt: new Date(),
+                  errorCode: 'LIBERATION_FLASH_NON_PROUVEE'
+                },
+                paymentCreationLock: FieldValue.delete(),
+                updatedAt: new Date()
+              });
+              return;
+            }
+
+            transaction.update(campagneRef, {
+              produitsDetail: decision.produitsDetail,
+              updatedAt: new Date(),
+            });
+            transaction.update(reservationRef, {
+              status: 'released',
+              releasedAt: new Date(),
+              updatedAt: new Date(),
+              releaseReason: 'creation_stripe_refusee',
+            });
             transaction.update(commandeRef, {
               paymentCreationAttempt: {
                 ...attempt,
-                status: 'uncertain',
+                status: 'refused',
                 updatedAt: new Date(),
-                errorCode: String(
-                  stripeError.code || 'STRIPE_REQUEST_UNCERTAIN'
-                ).slice(0, 80)
+                errorCode: String(stripeError.code || 'STRIPE_INVALID_REQUEST').slice(0, 80)
               },
               paymentCreationLock: FieldValue.delete(),
               updatedAt: new Date()
@@ -2470,12 +3063,29 @@ const attemptId = crypto.randomUUID();
           });
         } catch (firestoreError) {
           console.error(
-            'Impossible de marquer la tentative comme incertaine:',
+            'Impossible de qualifier la tentative après erreur Stripe:',
             firestoreError.message
           );
         }
 
         throw stripeError;
+      }
+
+      if (stripeSimule && scenarioPaiement === 'pause-avant-finalisation') {
+        const debutAttente = Date.now();
+        while (Date.now() - debutAttente < 8000) {
+          const reservationEnAttente = await db
+            .collection('flash_sale_reservations')
+            .doc(attemptId)
+            .get();
+          if (
+            reservationEnAttente.exists
+            && reservationEnAttente.data().status === 'consumed'
+          ) {
+            break;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
       }
 
       // 3. Enregistrer le PaymentIntent sans écraser un webhook
@@ -2494,20 +3104,88 @@ const attemptId = crypto.randomUUID();
           return { ok: false };
         }
 
+        const reservationRef = attempt.flashCampaignId
+          ? db.collection('flash_sale_reservations').doc(attemptId)
+          : null;
+        const reservationSnap = reservationRef
+          ? await transaction.get(reservationRef)
+          : null;
+        const reservation = reservationSnap?.exists ? reservationSnap.data() : null;
+
         if (
-  attempt.status === 'succeeded' &&
-  latest.stripePaymentIntentId === paymentIntent.id
-) {
-  return { ok: true, alreadyPaid: true };
-}
+          attempt.status === 'succeeded' &&
+          latest.stripePaymentIntentId === paymentIntent.id
+        ) {
+          if (attempt.flashCampaignId) {
+            if (
+              !reservation
+              || reservation.status !== 'consumed'
+              || String(reservation.paymentIntentId || '') !== paymentIntent.id
+            ) {
+              console.error('Discordance finalisation après consommation :', {
+                commandeId: commandeRef.id,
+                attemptId,
+                paymentIntentId: paymentIntent.id,
+                reservationStatus: reservation?.status || null,
+              });
+              return { ok: false, code: 'RESERVATION_FLASH_DISCORDANTE' };
+            }
+          }
+          return { ok: true, alreadyPaid: true };
+        }
 
-if (latest.statut === 'payée') {
-  return { ok: false };
-}
-
+        if (latest.statut === 'payée') {
+          return { ok: false };
+        }
 
         if (attempt.status !== 'creating') {
           return { ok: false };
+        }
+
+        if (attempt.flashCampaignId) {
+          if (
+            !reservation
+            || String(reservation.campaignId || '') !== String(attempt.flashCampaignId)
+            || String(reservation.attemptId || '') !== attemptId
+          ) {
+            console.error('Discordance réservation flash à la finalisation :', {
+              commandeId: commandeRef.id,
+              attemptId,
+              paymentIntentId: paymentIntent.id,
+            });
+            return { ok: false, code: 'RESERVATION_FLASH_ABSENTE' };
+          }
+          if (reservation.status === 'consumed') {
+            console.error('Discordance : réservation consommée avant finalisation incohérente :', {
+              commandeId: commandeRef.id,
+              attemptId,
+              paymentIntentId: paymentIntent.id,
+            });
+            return { ok: false, code: 'RESERVATION_FLASH_DISCORDANTE' };
+          }
+          if (reservation.status === 'released') {
+            console.error('Discordance : réservation déjà libérée à la finalisation :', {
+              commandeId: commandeRef.id,
+              attemptId,
+              paymentIntentId: paymentIntent.id,
+            });
+            return { ok: false, code: 'RESERVATION_DEJA_LIBEREE' };
+          }
+          if (
+            reservation.status !== 'reserved'
+            || (
+              reservation.paymentIntentId
+              && String(reservation.paymentIntentId) !== paymentIntent.id
+            )
+          ) {
+            console.error('Discordance réservation flash :', {
+              commandeId: commandeRef.id,
+              attemptId,
+              paymentIntentId: paymentIntent.id,
+              reservationStatus: reservation.status,
+            });
+            return { ok: false, code: 'RESERVATION_FLASH_DISCORDANTE' };
+          }
         }
 
         // Lier le code promo au PaymentIntent réellement créé par Stripe.
@@ -2541,6 +3219,13 @@ if (latest.statut === 'payée') {
               promoReservationOk = false;
             }
           }
+        }
+
+        if (reservationRef && reservation?.status === 'reserved') {
+          transaction.update(reservationRef, {
+            paymentIntentId: paymentIntent.id,
+            updatedAt: new Date(),
+          });
         }
 
         transaction.update(commandeRef, {
@@ -2595,7 +3280,7 @@ if (latest.statut === 'payée') {
         );
 
         try {
-          const intentAnnule = await stripe.paymentIntents.cancel(
+          const intentAnnule = await annulerPaymentIntentStripe(
             paymentIntent.id
           );
 
@@ -3388,40 +4073,114 @@ app.get('/admin/flash-sale', requireAdmin, async (req, res) => {
   }
 });
 
-app.post('/admin/flash-sale', requireAdmin, async (req, res) => {
+const {
+  creerCampagneBrouillon,
+  archiverCampagne,
+  listerCampagnes,
+  lireCampagne,
+  reponsePublicationFlashDesactivee,
+} = require('./flashCampaigns');
+
+function envoyerResultatCampagne(res, error) {
+  const status = Number.isInteger(error.status) ? error.status : 500;
+
+  if (status >= 500) {
+    console.error('[ADMIN] Erreur campagne flash:', error);
+  }
+
+  return res.status(status).json({
+    error: error.code || 'CAMPAGNE_FLASH_IMPOSSIBLE',
+    message: status >= 500
+      ? 'Impossible de traiter la campagne flash'
+      : error.message,
+  });
+}
+
+// Publication volontairement coupée : le paiement ne réserve pas encore les quotas.
+app.post('/admin/flash-sale', requireAdmin, (req, res) => {
+  const reponse = reponsePublicationFlashDesactivee();
+  return res.status(reponse.status).json(reponse.body);
+});
+
+app.post('/admin/flash-campaigns', requireAdmin, async (req, res) => {
   try {
     if (!db) {
       return res.status(503).json({ error: 'Firestore indisponible' });
     }
 
-    const produitsDetail = Array.isArray(req.body?.produitsDetail)
-      ? req.body.produitsDetail
-      : [];
-    const dureeHeures = Number(req.body?.dureeHeures || 24);
-
-    if (produitsDetail.length === 0) {
-      return res.status(400).json({ error: 'Aucun produit sélectionné' });
-    }
-
-    if (!Number.isFinite(dureeHeures) || dureeHeures <= 0 || dureeHeures > 168) {
-      return res.status(400).json({ error: 'Durée invalide (1 à 168 heures)' });
-    }
-
-    const endTimestamp = Date.now() + dureeHeures * 60 * 60 * 1000;
-
-    await db.collection('flash_sales').doc('active_sale').set({
-      produitsDetail,
-      endTimestamp,
-      stockLeft: produitsDetail.reduce((sum, p) => sum + Number(p.stockLeft || 0), 0),
-      createdAt: new Date(),
-      createdBy: req.adminUid,
+    const campagne = await creerCampagneBrouillon({
+      db,
+      adminUid: req.adminUid,
+      produitsDetail: req.body?.produitsDetail,
+      dureeHeures: req.body?.dureeHeures,
     });
 
-    console.log(`[ADMIN] Vente flash créée : ${produitsDetail.length} produit(s), ${dureeHeures}h`);
-    return res.json({ success: true, endTimestamp, produitsDetail });
+    return res.status(201).json({
+      success: true,
+      published: false,
+      status: 'draft',
+      campagne,
+    });
   } catch (error) {
-    console.error('[ADMIN] Erreur création vente flash:', error);
-    return res.status(500).json({ error: 'Impossible de créer la vente flash' });
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
+app.get('/admin/flash-campaigns', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const campagnes = await listerCampagnes({
+      db,
+      adminUid: req.adminUid,
+    });
+
+    return res.json({ success: true, campagnes });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
+app.get('/admin/flash-campaigns/:campaignId', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const campagne = await lireCampagne({
+      db,
+      adminUid: req.adminUid,
+      campaignId: req.params.campaignId,
+    });
+
+    return res.json({ success: true, campagne });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
+app.post('/admin/flash-campaigns/:campaignId/close', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const resultat = await archiverCampagne({
+      db,
+      adminUid: req.adminUid,
+      campaignId: req.params.campaignId,
+    });
+
+    return res.json({
+      success: true,
+      published: false,
+      dejaFermee: resultat.dejaFermee,
+      campagne: resultat.campagne,
+    });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
   }
 });
 

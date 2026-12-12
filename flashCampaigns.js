@@ -1,0 +1,712 @@
+// Campagnes de vente flash en brouillon.
+// Cette étape ne publie aucune campagne et ne lit aucun stock physique.
+
+const crypto = require('crypto');
+const { produitsParMarque } = require('./data/produitsData');
+const { prixParContenance } = require('./data/prixParContenance.cjs');
+
+const PRODUITS = Object.values(produitsParMarque).flat();
+const PRODUIT_PAR_ID = new Map(PRODUITS.map((produit) => [String(produit.id), produit]));
+
+const STATUT_BROUILLON = 'draft';
+const STATUT_FERMEE = 'closed';
+
+function erreur(status, code, message) {
+  const error = new Error(message);
+  error.status = status;
+  error.code = code;
+  return error;
+}
+
+function exigerAdminUid(adminUid) {
+  if (typeof adminUid !== 'string' || adminUid.trim() === '') {
+    throw erreur(403, 'ADMIN_REQUIS', 'Accès administrateur requis');
+  }
+  return adminUid.trim();
+}
+
+function enCentimes(montant) {
+  if (typeof montant !== 'number' || !Number.isFinite(montant)) {
+    return null;
+  }
+  const produit = montant * 100;
+  const centimes = Math.round(produit);
+  if (!Number.isSafeInteger(centimes) || Math.abs(produit - centimes) > 1e-6) {
+    return null;
+  }
+  return centimes;
+}
+
+function validerDureeHeures(dureeHeures) {
+  if (!Number.isSafeInteger(dureeHeures) || dureeHeures < 1 || dureeHeures > 168) {
+    throw erreur(
+      400,
+      'DUREE_INVALIDE',
+      'La durée doit être un nombre entier d\'heures, entre 1 et 168.'
+    );
+  }
+  return dureeHeures;
+}
+
+function validerQuota(article) {
+  if (Object.prototype.hasOwnProperty.call(article, 'stockLeft')) {
+    throw erreur(
+      400,
+      'STOCK_LEFT_INTERDIT',
+      'Le stock ne peut pas servir de quota. Indiquez un quota entier.'
+    );
+  }
+
+  if (!Object.prototype.hasOwnProperty.call(article, 'quota')) {
+    throw erreur(400, 'QUOTA_ABSENT', 'Le quota du produit est obligatoire.');
+  }
+
+  const quota = article.quota;
+  if (typeof quota !== 'number' || !Number.isSafeInteger(quota) || quota < 0) {
+    throw erreur(
+      400,
+      'QUOTA_INVALIDE',
+      'Le quota doit être un nombre entier supérieur ou égal à zéro.'
+    );
+  }
+
+  return quota;
+}
+
+function validerProduitsCampagne(produitsDetail) {
+  if (!Array.isArray(produitsDetail)) {
+    throw erreur(400, 'PRODUITS_INVALIDES', 'La liste des produits est invalide.');
+  }
+
+  if (produitsDetail.length === 0) {
+    throw erreur(400, 'AUCUN_PRODUIT', 'Ajoutez au moins un produit.');
+  }
+
+  const vus = new Set();
+  const produits = [];
+
+  for (const article of produitsDetail) {
+    if (!article || typeof article !== 'object' || Array.isArray(article)) {
+      throw erreur(400, 'PRODUIT_INVALIDE', 'Un produit de la campagne est invalide.');
+    }
+
+    const productId = String(article.productId ?? '').trim();
+    const produit = PRODUIT_PAR_ID.get(productId);
+    if (!produit) {
+      throw erreur(400, 'PRODUIT_INCONNU', `Produit inconnu : ${productId || '(vide)'}`);
+    }
+
+    const contenance = typeof article.contenance === 'string'
+      ? article.contenance.trim()
+      : '';
+    if (!contenance) {
+      throw erreur(400, 'CONTENANCE_MANQUANTE', `Contenance absente pour le produit ${productId}.`);
+    }
+
+    const grille = prixParContenance[produit.nom];
+    if (!grille || !Object.prototype.hasOwnProperty.call(grille, contenance)) {
+      throw erreur(
+        400,
+        'CONTENANCE_NON_TARIFEE',
+        `Contenance non tarifée pour ${produit.nom} (${contenance}).`
+      );
+    }
+
+    const prixNormal = Number(grille[contenance]);
+    const centimesNormal = enCentimes(prixNormal);
+    if (!Number.isFinite(prixNormal) || prixNormal <= 0 || centimesNormal === null || centimesNormal <= 0) {
+      throw erreur(
+        500,
+        'PRIX_NORMAL_INVALIDE',
+        `Prix officiel invalide pour ${produit.nom} (${contenance}).`
+      );
+    }
+
+    const centimesFlash = enCentimes(article.prixFlash);
+    if (centimesFlash === null || centimesFlash <= 0 || centimesFlash >= centimesNormal) {
+      throw erreur(
+        400,
+        'PRIX_FLASH_INVALIDE',
+        `Le prix flash de ${produit.nom} (${contenance}) doit être strictement inférieur au prix officiel.`
+      );
+    }
+
+    const quotaInitial = validerQuota(article);
+    const cle = `${productId}::${contenance}`;
+    if (vus.has(cle)) {
+      throw erreur(
+        400,
+        'PRODUIT_DUPLIQUE',
+        `Le produit ${productId} (${contenance}) est déjà dans la campagne.`
+      );
+    }
+    vus.add(cle);
+
+    produits.push({
+      productId,
+      nom: produit.nom,
+      contenance,
+      prixNormal,
+      prixFlash: centimesFlash / 100,
+      quotaInitial,
+      quantiteReservee: 0,
+      quantiteConsommee: 0,
+    });
+  }
+
+  return produits;
+}
+
+function calculerQuantiteDisponible(ligne) {
+  return ligne.quotaInitial - ligne.quantiteReservee - ligne.quantiteConsommee;
+}
+
+function reponsePublicationFlashDesactivee() {
+  return {
+    status: 409,
+    body: {
+      error: 'PUBLICATION_FLASH_DESACTIVEE',
+      message: 'La publication d\'une vente flash est désactivée tant que la réservation des quotas n\'est pas en place.',
+    },
+  };
+}
+
+// Prépare l'objet de projection, sans l'écrire.
+// Seule une campagne active pourrait être projetée. Cette étape n'en crée aucune.
+function construireProjectionActiveSale(campagne) {
+  if (!campagne || campagne.status !== 'active' || campagne.published !== true) {
+    throw erreur(
+      409,
+      'PROJECTION_REFUSEE',
+      'Une campagne en brouillon ou fermée ne peut pas être publiée.'
+    );
+  }
+
+  return {
+    campaignId: campagne.campaignId,
+    flashId: campagne.flashId,
+    endTimestamp: campagne.endTimestamp,
+    produitsDetail: campagne.produitsDetail,
+  };
+}
+
+async function creerCampagneBrouillon({
+  db,
+  adminUid,
+  produitsDetail,
+  dureeHeures,
+  genererIdentifiant,
+}) {
+  const createdBy = exigerAdminUid(adminUid);
+  const produitsValides = validerProduitsCampagne(produitsDetail);
+  const duree = validerDureeHeures(dureeHeures);
+  const nouvelIdentifiant = genererIdentifiant || (() => crypto.randomUUID());
+
+  const campaignId = nouvelIdentifiant();
+  const flashId = nouvelIdentifiant();
+  const maintenant = new Date();
+
+  const campagne = {
+    campaignId,
+    flashId,
+    status: STATUT_BROUILLON,
+    published: false,
+    dureeHeures: duree,
+    endTimestamp: null,
+    produitsDetail: produitsValides.map((ligne) => ({
+      ...ligne,
+      flashId: nouvelIdentifiant(),
+    })),
+    createdAt: maintenant,
+    createdBy,
+    updatedAt: maintenant,
+    closedAt: null,
+    closedBy: null,
+  };
+
+  const ref = db.collection('flash_sale_campaigns').doc(campaignId);
+
+  await db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(ref);
+
+    if (snap.exists) {
+      throw erreur(
+        409,
+        'CAMPAGNE_DEJA_EXISTANTE',
+        'Cet identifiant de campagne existe déjà et ne peut pas être réutilisé.'
+      );
+    }
+
+    transaction.create(ref, campagne);
+  });
+
+  return campagne;
+}
+
+async function archiverCampagne({ db, adminUid, campaignId }) {
+  const closedBy = exigerAdminUid(adminUid);
+  const id = typeof campaignId === 'string' ? campaignId.trim() : '';
+
+  if (!id) {
+    throw erreur(400, 'CAMPAGNE_ID_REQUIS', 'Identifiant de campagne obligatoire.');
+  }
+
+  const ref = db.collection('flash_sale_campaigns').doc(id);
+
+  return db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(ref);
+
+    if (!snap.exists) {
+      throw erreur(404, 'CAMPAGNE_INTROUVABLE', 'Campagne introuvable.');
+    }
+
+    const campagne = snap.data();
+
+    if (campagne.status === STATUT_FERMEE) {
+      return { campagne, dejaFermee: true };
+    }
+
+    if (campagne.status !== STATUT_BROUILLON) {
+      throw erreur(
+        409,
+        'STATUT_CAMPAGNE_NON_FERMABLE',
+        'Seule une campagne en brouillon peut être archivée.'
+      );
+    }
+
+    const maj = {
+      status: STATUT_FERMEE,
+      published: false,
+      closedAt: new Date(),
+      closedBy,
+      updatedAt: new Date(),
+    };
+
+    transaction.update(ref, maj);
+
+    return {
+      campagne: { ...campagne, ...maj },
+      dejaFermee: false,
+    };
+  });
+}
+
+async function listerCampagnes({ db, adminUid }) {
+  exigerAdminUid(adminUid);
+
+  const snap = await db.collection('flash_sale_campaigns').get();
+  return snap.docs.map((docSnap) => docSnap.data());
+}
+
+async function lireCampagne({ db, adminUid, campaignId }) {
+  exigerAdminUid(adminUid);
+  const id = typeof campaignId === 'string' ? campaignId.trim() : '';
+
+  if (!id) {
+    throw erreur(400, 'CAMPAGNE_ID_REQUIS', 'Identifiant de campagne obligatoire.');
+  }
+
+  const ref = db.collection('flash_sale_campaigns').doc(id);
+
+  return db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(ref);
+
+    if (!snap.exists) {
+      throw erreur(404, 'CAMPAGNE_INTROUVABLE', 'Campagne introuvable.');
+    }
+
+    return snap.data();
+  });
+}
+
+const RESERVATION_RESERVEE = 'reserved';
+const RESERVATION_CONSOMMEE = 'consumed';
+const RESERVATION_LIBEREE = 'released';
+
+function articleRevendiqueFlash(article) {
+  if (!article || typeof article !== 'object' || Array.isArray(article)) {
+    return false;
+  }
+  if (article.estVenteFlash === true) return true;
+  return typeof article.campaignId === 'string' && article.campaignId.trim() !== '';
+}
+
+function verifierCompteursLigne(ligne) {
+  if (!ligne || typeof ligne !== 'object') {
+    throw erreur(409, 'QUOTA_INVALIDE', 'Compteur de quota illisible.');
+  }
+  for (const champ of ['quotaInitial', 'quantiteReservee', 'quantiteConsommee']) {
+    if (!Number.isSafeInteger(ligne[champ]) || ligne[champ] < 0) {
+      throw erreur(409, 'QUOTA_INVALIDE', 'Les compteurs de quota doivent être des entiers positifs.');
+    }
+  }
+  if (ligne.quantiteReservee + ligne.quantiteConsommee > ligne.quotaInitial) {
+    throw erreur(409, 'QUOTA_DEPASSE', 'Les compteurs dépassent le quota de la campagne.');
+  }
+}
+
+function centimesPrixFlash(ligne) {
+  const centimes = enCentimes(Number(ligne?.prixFlash));
+  if (centimes === null || centimes <= 0) {
+    throw erreur(409, 'PRIX_FLASH_INVALIDE', 'Le prix flash de la campagne est invalide.');
+  }
+  return centimes;
+}
+
+function verifierCampagnePayable(campagne, maintenantMs) {
+  if (!campagne || typeof campagne !== 'object') {
+    throw erreur(404, 'CAMPAGNE_INTROUVABLE', 'Campagne flash introuvable.');
+  }
+  if (campagne.status !== 'active' || campagne.published !== true) {
+    throw erreur(409, 'CAMPAGNE_NON_PAYABLE', 'Cette campagne flash n’est pas payable.');
+  }
+  const fin = Number(campagne.endTimestamp);
+  if (!Number.isFinite(fin) || fin <= maintenantMs) {
+    throw erreur(409, 'CAMPAGNE_EXPIREE', 'Cette campagne flash est terminée.');
+  }
+  if (!Array.isArray(campagne.produitsDetail) || campagne.produitsDetail.length === 0) {
+    throw erreur(409, 'CAMPAGNE_NON_PAYABLE', 'Cette campagne flash ne contient aucun produit.');
+  }
+}
+
+function trouverLigneCampagne(produitsDetail, productId, contenance) {
+  return (produitsDetail || []).find((ligne) => (
+    String(ligne.productId) === String(productId)
+    && String(ligne.contenance) === String(contenance)
+  )) || null;
+}
+
+function modifierCompteurs(produitsDetail, lignes, mode) {
+  if (!Array.isArray(produitsDetail)) {
+    throw erreur(409, 'QUOTA_INVALIDE', 'Compteurs de campagne illisibles.');
+  }
+  const copie = produitsDetail.map((ligne) => ({ ...ligne }));
+  for (const demande of lignes || []) {
+    const quantite = demande.quantite;
+    if (!Number.isSafeInteger(quantite) || quantite < 1) {
+      throw erreur(409, 'QUANTITE_INVALIDE', 'Quantité flash invalide.');
+    }
+    const ligne = trouverLigneCampagne(copie, demande.productId, demande.contenance);
+    if (!ligne) {
+      throw erreur(409, 'LIGNE_FLASH_ABSENTE', 'Le produit ne fait pas partie de la campagne.');
+    }
+    verifierCompteursLigne(ligne);
+    let reservee = ligne.quantiteReservee;
+    let consommee = ligne.quantiteConsommee;
+    if (mode === 'reserver') reservee += quantite;
+    if (mode === 'liberer') reservee -= quantite;
+    if (mode === 'consommer') {
+      reservee -= quantite;
+      consommee += quantite;
+    }
+    if (
+      !Number.isSafeInteger(reservee) || reservee < 0
+      || !Number.isSafeInteger(consommee) || consommee < 0
+      || reservee + consommee > ligne.quotaInitial
+    ) {
+      throw erreur(409, 'QUOTA_INSUFFISANT', 'Le quota flash est insuffisant.');
+    }
+    ligne.quantiteReservee = reservee;
+    ligne.quantiteConsommee = consommee;
+  }
+  return copie;
+}
+
+function empreinteLignes(lignes) {
+  return JSON.stringify(
+    (lignes || [])
+      .map((ligne) => ({
+        productId: String(ligne.productId),
+        contenance: String(ligne.contenance),
+        quantite: ligne.quantite,
+      }))
+      .sort((a, b) => `${a.productId}${a.contenance}`.localeCompare(`${b.productId}${b.contenance}`))
+  );
+}
+
+function echecReservation(status, code, message) {
+  return { ok: false, status, error: code, message };
+}
+
+function identiteReservation(reservation, { uid, commandeId, attemptId }) {
+  return Boolean(
+    reservation
+    && String(reservation.uid || '') === uid
+    && String(reservation.commandeId || '') === commandeId
+    && String(reservation.attemptId || '') === attemptId
+    && reservation.currency === 'eur'
+  );
+}
+
+function preparerReservationFlash({
+  flash,
+  campagneNouvelle,
+  nouvelleReservationExiste,
+  ancienneReservation,
+  campagneAncienne,
+  annulationConfirmee,
+  paymentIntentAnnuleId,
+  previousAttempt,
+  uid,
+  commandeId,
+  maintenantMs,
+}) {
+  const campagnesMaj = new Map();
+  let liberer = false;
+
+  if (previousAttempt && previousAttempt.flashCampaignId) {
+    if (!ancienneReservation) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_ABSENTE',
+        'La réservation flash précédente est introuvable.'
+      );
+    }
+    if (
+      String(ancienneReservation.uid || '') !== uid
+      || String(ancienneReservation.commandeId || '') !== commandeId
+      || String(ancienneReservation.attemptId || '') !== String(previousAttempt.attemptId || '')
+      || String(ancienneReservation.campaignId || '') !== String(previousAttempt.flashCampaignId)
+    ) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_DISCORDANTE',
+        'La réservation flash précédente ne correspond pas à cette commande.'
+      );
+    }
+    if (ancienneReservation.status === RESERVATION_CONSOMMEE) {
+      return echecReservation(
+        409,
+        'RESERVATION_DEJA_CONSOMMEE',
+        'La réservation flash précédente est déjà consommée.'
+      );
+    }
+    if (ancienneReservation.status === RESERVATION_RESERVEE) {
+      if (!annulationConfirmee) {
+        return echecReservation(
+          409,
+          'ANCIENNE_RESERVATION_A_VERIFIER',
+          'L’ancienne réservation ne peut pas être libérée sans annulation Stripe confirmée.'
+        );
+      }
+      if (
+        ancienneReservation.paymentIntentId
+        && String(ancienneReservation.paymentIntentId) !== String(paymentIntentAnnuleId || '')
+      ) {
+        return echecReservation(
+          409,
+          'RESERVATION_FLASH_DISCORDANTE',
+          'Le paiement annulé ne correspond pas à l’ancienne réservation.'
+        );
+      }
+      if (
+        !campagneAncienne
+        || String(campagneAncienne.campaignId || '') !== String(ancienneReservation.campaignId)
+      ) {
+        return echecReservation(
+          409,
+          'CAMPAGNE_NON_PAYABLE',
+          'La campagne de l’ancienne réservation est introuvable.'
+        );
+      }
+      try {
+        campagnesMaj.set(
+          ancienneReservation.campaignId,
+          modifierCompteurs(campagneAncienne.produitsDetail, ancienneReservation.lignes, 'liberer')
+        );
+        liberer = true;
+      } catch (error) {
+        return echecReservation(error.status || 409, error.code || 'QUOTA_INVALIDE', error.message);
+      }
+    } else if (ancienneReservation.status !== RESERVATION_LIBEREE) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_DISCORDANTE',
+        'L’ancienne réservation flash est dans un état inconnu.'
+      );
+    }
+  }
+
+  if (flash) {
+    if (nouvelleReservationExiste) {
+      return echecReservation(
+        409,
+        'RESERVATION_DEJA_EXISTANTE',
+        'Une réservation existe déjà pour cette tentative.'
+      );
+    }
+    try {
+      verifierCampagnePayable(campagneNouvelle, maintenantMs);
+    } catch (error) {
+      return echecReservation(error.status || 409, error.code || 'CAMPAGNE_NON_PAYABLE', error.message);
+    }
+    if (!campagneNouvelle || String(campagneNouvelle.campaignId) !== String(flash.campaignId)) {
+      return echecReservation(409, 'CAMPAGNE_NON_PAYABLE', 'La campagne flash ne correspond pas au calcul.');
+    }
+    const base = campagnesMaj.get(flash.campaignId) || campagneNouvelle.produitsDetail;
+    try {
+      for (const ligne of flash.lignes) {
+        const ligneCampagne = trouverLigneCampagne(base, ligne.productId, ligne.contenance);
+        if (!ligneCampagne || centimesPrixFlash(ligneCampagne) !== ligne.prixFlashCents) {
+          return echecReservation(
+            409,
+            'PRIX_FLASH_MODIFIE',
+            'Le prix flash a changé. Veuillez réessayer.'
+          );
+        }
+      }
+      campagnesMaj.set(flash.campaignId, modifierCompteurs(base, flash.lignes, 'reserver'));
+    } catch (error) {
+      return echecReservation(error.status || 409, error.code || 'QUOTA_INSUFFISANT', error.message);
+    }
+  }
+
+  return {
+    ok: true,
+    campagnes: [...campagnesMaj.entries()].map(([campaignId, produitsDetail]) => ({
+      campaignId,
+      produitsDetail,
+    })),
+    liberer,
+    creer: Boolean(flash),
+  };
+}
+
+function reservationCompatibleAvecPaiement(reservation, attendu) {
+  if (!reservation || reservation.status !== RESERVATION_RESERVEE) return false;
+  if (!identiteReservation(reservation, attendu)) return false;
+  if (String(reservation.campaignId || '') !== String(attendu.campaignId || '')) return false;
+  if (reservation.montantCents !== attendu.montantCents) return false;
+  if (
+    reservation.paymentIntentId
+    && String(reservation.paymentIntentId) !== String(attendu.paymentIntentId || '')
+  ) {
+    return false;
+  }
+  return empreinteLignes(reservation.lignes) === empreinteLignes(attendu.lignes);
+}
+
+function deciderConsommationFlash({
+  reservation,
+  campagne,
+  uid,
+  commandeId,
+  attemptId,
+  paymentIntentId,
+  montantRecu,
+  currency,
+}) {
+  if (!reservation) {
+    return { action: 'refuser', reason: 'Réservation flash absente' };
+  }
+  if (
+    !identiteReservation(reservation, { uid, commandeId, attemptId })
+    || currency !== 'eur'
+    || !Number.isSafeInteger(montantRecu)
+    || reservation.montantCents !== montantRecu
+  ) {
+    return { action: 'refuser', reason: 'Réservation flash non correspondante' };
+  }
+  if (
+    reservation.paymentIntentId
+    && String(reservation.paymentIntentId) !== String(paymentIntentId)
+  ) {
+    return { action: 'refuser', reason: 'PaymentIntent différent de la réservation' };
+  }
+  if (
+    reservation.status === RESERVATION_CONSOMMEE
+    && String(reservation.paymentIntentId || '') === String(paymentIntentId)
+  ) {
+    return { action: 'deja' };
+  }
+  if (reservation.status !== RESERVATION_RESERVEE) {
+    return { action: 'refuser', reason: 'Réservation flash dans un état terminal' };
+  }
+  if (!campagne || String(campagne.campaignId || '') !== String(reservation.campaignId || '')) {
+    return { action: 'refuser', reason: 'Campagne de la réservation introuvable' };
+  }
+  try {
+    return {
+      action: 'consommer',
+      produitsDetail: modifierCompteurs(campagne.produitsDetail, reservation.lignes, 'consommer'),
+    };
+  } catch (error) {
+    return { action: 'refuser', reason: error.code || 'QUOTA_INVALIDE' };
+  }
+}
+
+function deciderLiberationFlash({
+  reservation,
+  campagne,
+  uid,
+  commandeId,
+  attemptId,
+  paymentIntentId,
+  montantIntent,
+  currency,
+}) {
+  if (!reservation) {
+    return { action: 'refuser', reason: 'Réservation flash absente' };
+  }
+  if (
+    !identiteReservation(reservation, { uid, commandeId, attemptId })
+    || currency !== 'eur'
+    || !Number.isSafeInteger(montantIntent)
+    || reservation.montantCents !== montantIntent
+  ) {
+    return { action: 'refuser', reason: 'Réservation flash non correspondante' };
+  }
+  if (
+    reservation.paymentIntentId
+    && String(reservation.paymentIntentId) !== String(paymentIntentId)
+  ) {
+    return { action: 'refuser', reason: 'PaymentIntent différent de la réservation' };
+  }
+  if (
+    reservation.status === RESERVATION_LIBEREE
+    && (
+      !reservation.paymentIntentId
+      || String(reservation.paymentIntentId) === String(paymentIntentId)
+    )
+  ) {
+    return { action: 'deja' };
+  }
+  if (reservation.status !== RESERVATION_RESERVEE) {
+    return { action: 'refuser', reason: 'Réservation flash dans un état terminal' };
+  }
+  if (!campagne || String(campagne.campaignId || '') !== String(reservation.campaignId || '')) {
+    return { action: 'refuser', reason: 'Campagne de la réservation introuvable' };
+  }
+  try {
+    return {
+      action: 'liberer',
+      produitsDetail: modifierCompteurs(campagne.produitsDetail, reservation.lignes, 'liberer'),
+    };
+  } catch (error) {
+    return { action: 'refuser', reason: error.code || 'QUOTA_INVALIDE' };
+  }
+}
+
+module.exports = {
+  STATUT_BROUILLON,
+  STATUT_FERMEE,
+  RESERVATION_RESERVEE,
+  RESERVATION_CONSOMMEE,
+  RESERVATION_LIBEREE,
+  calculerQuantiteDisponible,
+  validerProduitsCampagne,
+  reponsePublicationFlashDesactivee,
+  construireProjectionActiveSale,
+  creerCampagneBrouillon,
+  archiverCampagne,
+  listerCampagnes,
+  lireCampagne,
+  articleRevendiqueFlash,
+  centimesPrixFlash,
+  verifierCampagnePayable,
+  trouverLigneCampagne,
+  preparerReservationFlash,
+  reservationCompatibleAvecPaiement,
+  deciderConsommationFlash,
+  deciderLiberationFlash,
+};
