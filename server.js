@@ -8,7 +8,8 @@ const crypto = require('crypto');
 
 const {
   getFirestore,
-  FieldValue
+  FieldValue,
+  FieldPath
 } = require('firebase-admin/firestore');
 
 const {
@@ -171,6 +172,154 @@ function toISO(value) {
     return new Date(value.seconds * 1000).toISOString();
   }
   return null;
+}
+
+function identifiantClientAdmin(valeur) {
+  if (typeof valeur !== 'string') return null;
+  const uid = valeur.trim();
+  if (!uid || uid.length > 128) return null;
+  if (uid.includes('@') || /\s/.test(uid) || uid.startsWith('guest_')) return null;
+  return uid;
+}
+
+function commandeDuClient(data, uid) {
+  return Boolean(data) && String(data.userId || '') === uid;
+}
+
+const TAILLE_PAGE_COMMANDES_CLIENT = 100;
+
+function formaterCommandeClient(docSnap, uid) {
+  const data = docSnap.data();
+  if (!commandeDuClient(data, uid)) return null;
+  return {
+    id: docSnap.id,
+    userId: uid,
+    statut: data.statut || 'inconnu',
+    total: Number(data.total || 0),
+    montantRecalcule: Number(data.montantRecalcule || 0),
+    reductionAppliquee: Number(data.reductionAppliquee || 0),
+    codePromo: data.codePromo || null,
+    articlesCount: Array.isArray(data.articles) ? data.articles.length : 0,
+    articles: Array.isArray(data.articles) ? data.articles : [],
+    adresseLivraison: data.adresseLivraison || null,
+    stripePaymentIntentId: data.stripePaymentIntentId || null,
+    stripePaymentStatus: data.stripePaymentStatus || null,
+    datePaiement: toISO(data.datePaiement),
+    createdAt: toISO(data.createdAt),
+    updatedAt: toISO(data.updatedAt)
+  };
+}
+
+function champDatePresent(data) {
+  return Boolean(data) && Object.prototype.hasOwnProperty.call(data, 'createdAt');
+}
+
+function decrireDateCurseur(valeur) {
+  if (valeur === null) return { kind: 'null' };
+  if (valeur === undefined) return null;
+  if (typeof valeur.toDate === 'function') {
+    const date = valeur.toDate();
+    return Number.isNaN(date.getTime()) ? { kind: 'null' } : { kind: 'time', value: date.toISOString() };
+  }
+  if (valeur instanceof Date) {
+    return Number.isNaN(valeur.getTime()) ? { kind: 'null' } : { kind: 'time', value: valeur.toISOString() };
+  }
+  if (typeof valeur === 'object' && typeof valeur.seconds === 'number' && Number.isFinite(valeur.seconds)) {
+    const date = new Date(valeur.seconds * 1000);
+    return Number.isNaN(date.getTime()) ? { kind: 'null' } : { kind: 'time', value: date.toISOString() };
+  }
+  if (typeof valeur === 'string') return { kind: 'string', value: valeur };
+  if (typeof valeur === 'number' && Number.isFinite(valeur)) return { kind: 'number', value: valeur };
+  if (typeof valeur === 'boolean') return { kind: 'bool', value: valeur };
+  return { kind: 'opaque' };
+}
+
+function valeurCurseurDate(date) {
+  if (!date) return undefined;
+  if (date.kind === 'null') return null;
+  if (date.kind === 'time') {
+    const valeur = new Date(date.value);
+    return Number.isNaN(valeur.getTime()) ? undefined : valeur;
+  }
+  if (date.kind === 'string') return date.value;
+  if (date.kind === 'number') return date.value;
+  if (date.kind === 'bool') return date.value;
+  return undefined;
+}
+
+function dateCurseurValide(date) {
+  if (!date || typeof date !== 'object') return false;
+  if (date.kind === 'null' || date.kind === 'opaque') return true;
+  if (date.kind === 'time') return typeof date.value === 'string' && !Number.isNaN(new Date(date.value).getTime());
+  if (date.kind === 'string') return typeof date.value === 'string';
+  if (date.kind === 'number') return Number.isFinite(date.value);
+  if (date.kind === 'bool') return typeof date.value === 'boolean';
+  return false;
+}
+
+function decoderCurseurCommandesClient(valeur) {
+  if (valeur === undefined || valeur === null || valeur === '') {
+    return { phase: 'dated' };
+  }
+  try {
+    const json = JSON.parse(Buffer.from(String(valeur), 'base64url').toString('utf8'));
+    if (!json || (json.phase !== 'dated' && json.phase !== 'undated')) return null;
+    if (typeof json.id !== 'string' || json.id.trim() === '') return null;
+    if (json.phase === 'undated') return { phase: 'undated', id: json.id.trim() };
+    if (!dateCurseurValide(json.createdAt)) return null;
+    const createdAt = json.createdAt.kind === 'null' || json.createdAt.kind === 'opaque'
+      ? { kind: json.createdAt.kind }
+      : { kind: json.createdAt.kind, value: json.createdAt.value };
+    return { phase: 'dated', id: json.id.trim(), createdAt };
+  } catch {
+    return null;
+  }
+}
+
+function encoderCurseurCommandesClient(curseur) {
+  return Buffer.from(JSON.stringify(curseur), 'utf8').toString('base64url');
+}
+
+function requeteRefuseeFauteIndex(error) {
+  const code = error && error.code;
+  if (code === 9 || code === 'failed-precondition') return true;
+  return /requires an index|FAILED_PRECONDITION/i.test(String(error && error.message || ''));
+}
+
+function instantDate(valeur) {
+  if (valeur instanceof Date) return valeur.getTime();
+  if (valeur && typeof valeur.toDate === 'function') return valeur.toDate().getTime();
+  if (valeur && typeof valeur.seconds === 'number') return valeur.seconds * 1000;
+  return NaN;
+}
+
+function comparerDatesCommandes(a, b) {
+  const va = a.get('createdAt');
+  const vb = b.get('createdAt');
+  const ra = va === null || va === undefined ? 0
+    : typeof va === 'boolean' ? 1
+    : typeof va === 'number' ? 2
+    : (va instanceof Date || typeof va.toDate === 'function' || typeof va.seconds === 'number') ? 3
+    : typeof va === 'string' ? 4
+    : 5;
+  const rb = vb === null || vb === undefined ? 0
+    : typeof vb === 'boolean' ? 1
+    : typeof vb === 'number' ? 2
+    : (vb instanceof Date || typeof vb.toDate === 'function' || typeof vb.seconds === 'number') ? 3
+    : typeof vb === 'string' ? 4
+    : 5;
+  if (ra !== rb) return rb - ra;
+  if (ra === 3) {
+    const delta = instantDate(vb) - instantDate(va);
+    if (delta !== 0 && !Number.isNaN(delta)) return delta;
+  } else if (ra === 4 && va !== vb) {
+    return va < vb ? 1 : -1;
+  } else if (ra === 2 && va !== vb) {
+    return vb - va;
+  } else if (ra === 1 && va !== vb) {
+    return vb === true ? 1 : -1;
+  }
+  return a.id < b.id ? 1 : a.id > b.id ? -1 : 0;
 }
 
 // =====================================================
@@ -2989,6 +3138,14 @@ const attemptId = crypto.randomUUID();
               return;
             }
 
+            const codePromoTentative = String(attempt.codePromo || '').trim().toUpperCase();
+            const promoRef = codePromoTentative
+              ? db.collection('promo_codes').doc(codePromoTentative)
+              : null;
+            const promoSnap = promoRef
+              ? await transaction.get(promoRef)
+              : null;
+
             const reservation = reservationSnap?.exists ? reservationSnap.data() : null;
             if (
               !reservation
@@ -3038,6 +3195,47 @@ const attemptId = crypto.randomUUID();
                 updatedAt: new Date()
               });
               return;
+            }
+
+            const promo = promoSnap?.exists ? promoSnap.data() : null;
+            const promoCorrespond = Boolean(
+              promo &&
+              promo.status === 'reserved' &&
+              String(promo.reservedByUid || '') === req.uid &&
+              String(promo.reservedCommandeId || '') === commandeRef.id &&
+              String(promo.reservedAttemptId || '') === attemptId &&
+              promo.reservedPaymentIntentId == null
+            );
+            if (codePromoTentative && !promoCorrespond) {
+              console.error('Libération promo refusée après refus Stripe :', {
+                commandeId: commandeRef.id,
+                attemptId,
+                codePromo: codePromoTentative,
+              });
+              transaction.update(commandeRef, {
+                paymentCreationAttempt: {
+                  ...attempt,
+                  status: 'uncertain',
+                  updatedAt: new Date(),
+                  errorCode: 'RESERVATION_PROMO_A_VERIFIER'
+                },
+                paymentCreationLock: FieldValue.delete(),
+                updatedAt: new Date()
+              });
+              return;
+            }
+
+            if (codePromoTentative) {
+              transaction.update(promoRef, {
+                status: 'active',
+                isActive: true,
+                reservedByUid: null,
+                reservedCommandeId: null,
+                reservedAttemptId: null,
+                reservedPaymentIntentId: null,
+                reservedAt: null,
+                updatedAt: new Date()
+              });
             }
 
             transaction.update(campagneRef, {
@@ -3563,6 +3761,220 @@ app.post('/admin/users/:uid/unblock', requireAdmin, async (req, res) => {
     ).json({
       error: 'Impossible de débloquer ce compte'
     });
+  }
+});
+
+// =====================================================
+// 📦 COMMANDES D'UN CLIENT (ADMIN)
+// =====================================================
+
+async function refuserCurseurEtranger(uid, id) {
+  const curseurDoc = await db.collection('commandes').doc(id).get();
+  if (curseurDoc.exists && !commandeDuClient(curseurDoc.data(), uid)) return true;
+  return false;
+}
+
+async function pageCommandesClientTriee(uid, curseur) {
+  const orders = [];
+  const dejaVus = new Set();
+  let nextCursor = null;
+  let phase = curseur.phase;
+
+  const ajouter = (docSnap) => {
+    if (dejaVus.has(docSnap.id)) return;
+    const ligne = formaterCommandeClient(docSnap, uid);
+    if (!ligne) return;
+    dejaVus.add(docSnap.id);
+    orders.push(ligne);
+  };
+
+  if (phase === 'dated') {
+    let requete = db.collection('commandes')
+      .where('userId', '==', uid)
+      .orderBy('createdAt', 'desc')
+      .orderBy(FieldPath.documentId(), 'desc')
+      .limit(TAILLE_PAGE_COMMANDES_CLIENT);
+    if (curseur.id) {
+      if (await refuserCurseurEtranger(uid, curseur.id)) return { erreur: 400 };
+      if (curseur.createdAt && curseur.createdAt.kind === 'opaque') {
+        const curseurDoc = await db.collection('commandes').doc(curseur.id).get();
+        if (!curseurDoc.exists) {
+          const error = new Error('Curseur opaque sans document');
+          error.secours = true;
+          throw error;
+        }
+        requete = requete.startAfter(curseurDoc);
+      } else {
+        const position = valeurCurseurDate(curseur.createdAt);
+        if (position === undefined && !(curseur.createdAt && curseur.createdAt.kind === 'null')) {
+          return { erreur: 400 };
+        }
+        requete = requete.startAfter(position, curseur.id);
+      }
+    }
+    const snapshot = await requete.get();
+    for (const docSnap of snapshot.docs) ajouter(docSnap);
+    if (snapshot.size === TAILLE_PAGE_COMMANDES_CLIENT) {
+      const dernier = snapshot.docs[snapshot.docs.length - 1];
+      const createdAt = decrireDateCurseur(dernier.get('createdAt'));
+      if (createdAt) {
+        nextCursor = encoderCurseurCommandesClient({
+          phase: 'dated',
+          id: dernier.id,
+          createdAt
+        });
+      }
+    } else {
+      phase = 'undated';
+    }
+  }
+
+  if (phase === 'undated' && !nextCursor && orders.length < TAILLE_PAGE_COMMANDES_CLIENT) {
+    if (curseur.phase === 'undated' && await refuserCurseurEtranger(uid, curseur.id)) {
+      return { erreur: 400 };
+    }
+    let dernierId = curseur.phase === 'undated' ? curseur.id : null;
+    let epuise = false;
+    let balayages = 0;
+    while (orders.length < TAILLE_PAGE_COMMANDES_CLIENT && balayages < 40) {
+      balayages += 1;
+      let requete = db.collection('commandes')
+        .where('userId', '==', uid)
+        .orderBy(FieldPath.documentId())
+        .limit(TAILLE_PAGE_COMMANDES_CLIENT);
+      if (dernierId) requete = requete.startAfter(dernierId);
+      const snapshot = await requete.get();
+      if (snapshot.empty) {
+        epuise = true;
+        break;
+      }
+      for (const docSnap of snapshot.docs) {
+        dernierId = docSnap.id;
+        if (champDatePresent(docSnap.data())) continue;
+        ajouter(docSnap);
+        if (orders.length >= TAILLE_PAGE_COMMANDES_CLIENT) break;
+      }
+      if (orders.length >= TAILLE_PAGE_COMMANDES_CLIENT) break;
+      if (snapshot.size < TAILLE_PAGE_COMMANDES_CLIENT) {
+        epuise = true;
+        break;
+      }
+    }
+    if (!epuise && dernierId) {
+      nextCursor = encoderCurseurCommandesClient({ phase: 'undated', id: dernierId });
+    }
+  }
+
+  return { orders, nextCursor };
+}
+
+async function pageCommandesClientSecours(uid, curseur) {
+  if (curseur.id && await refuserCurseurEtranger(uid, curseur.id)) return { erreur: 400 };
+  const documents = [];
+  let dernierId = null;
+  for (let balayage = 0; balayage < 200; balayage += 1) {
+    let requete = db.collection('commandes')
+      .where('userId', '==', uid)
+      .orderBy(FieldPath.documentId())
+      .limit(TAILLE_PAGE_COMMANDES_CLIENT);
+    if (dernierId) requete = requete.startAfter(dernierId);
+    const snapshot = await requete.get();
+    if (snapshot.empty) break;
+    documents.push(...snapshot.docs);
+    dernierId = snapshot.docs[snapshot.docs.length - 1].id;
+    if (snapshot.size < TAILLE_PAGE_COMMANDES_CLIENT) break;
+    if (balayage === 199) {
+      const error = new Error('Trop de commandes pour le parcours de secours');
+      throw error;
+    }
+  }
+
+  const avecDate = documents.filter((docSnap) => champDatePresent(docSnap.data()));
+  const sansDate = documents.filter((docSnap) => !champDatePresent(docSnap.data()));
+  avecDate.sort(comparerDatesCommandes);
+  sansDate.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+  const tries = avecDate.concat(sansDate);
+
+  let debut = 0;
+  if (curseur.id) {
+    const index = tries.findIndex((docSnap) => docSnap.id === curseur.id);
+    if (index >= 0) {
+      debut = index + 1;
+    } else if (curseur.phase === 'dated' && curseur.createdAt && curseur.createdAt.kind !== 'opaque') {
+      const fictif = {
+        id: curseur.id,
+        get(champ) {
+          if (champ !== 'createdAt') return undefined;
+          return valeurCurseurDate(curseur.createdAt);
+        }
+      };
+      debut = tries.findIndex((docSnap) => comparerDatesCommandes(fictif, docSnap) < 0);
+      if (debut < 0) debut = tries.length;
+    }
+  }
+
+  const page = tries.slice(debut, debut + TAILLE_PAGE_COMMANDES_CLIENT);
+  const orders = [];
+  const dejaVus = new Set();
+  for (const docSnap of page) {
+    if (dejaVus.has(docSnap.id)) continue;
+    const ligne = formaterCommandeClient(docSnap, uid);
+    if (!ligne) continue;
+    dejaVus.add(ligne.id);
+    orders.push(ligne);
+  }
+  let nextCursor = null;
+  if (debut + page.length < tries.length && page.length > 0) {
+    const dernier = page[page.length - 1];
+    nextCursor = champDatePresent(dernier.data())
+      ? encoderCurseurCommandesClient({
+        phase: 'dated',
+        id: dernier.id,
+        createdAt: decrireDateCurseur(dernier.get('createdAt')) || { kind: 'opaque' }
+      })
+      : encoderCurseurCommandesClient({ phase: 'undated', id: dernier.id });
+  }
+  return { orders, nextCursor };
+}
+
+app.get('/admin/users/:uid/orders', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const uid = identifiantClientAdmin(req.params.uid);
+    if (!uid) {
+      return res.status(400).json({ error: 'Identifiant client invalide' });
+    }
+
+    const curseur = decoderCurseurCommandesClient(req.query.cursor);
+    if (req.query.cursor && !curseur) {
+      return res.status(400).json({ error: 'Curseur de pagination invalide' });
+    }
+
+    let page;
+    try {
+      page = await pageCommandesClientTriee(uid, curseur);
+    } catch (error) {
+      if (requeteRefuseeFauteIndex(error)) throw error;
+      console.error('Tri des commandes client indisponible, parcours de secours:', error);
+      page = await pageCommandesClientSecours(uid, curseur);
+    }
+    if (page.erreur) {
+      return res.status(page.erreur).json({ error: 'Curseur de pagination invalide' });
+    }
+
+    return res.json({
+      success: true,
+      userId: uid,
+      orders: page.orders,
+      count: page.orders.length,
+      nextCursor: page.nextCursor
+    });
+  } catch (error) {
+    console.error('Erreur commandes client admin:', error);
+    return res.status(500).json({ error: 'Impossible de récupérer les commandes du client' });
   }
 });
 

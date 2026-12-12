@@ -1108,6 +1108,293 @@ try {
     ].join('/')
   );
 
+  function promoActive(code) {
+    return db.collection('promo_codes').doc(code).set({
+      isActive: true,
+      status: 'active',
+      reduction: 10,
+    });
+  }
+
+  function promoLiberee(promo) {
+    return Boolean(
+      promo
+      && promo.status === 'active'
+      && promo.isActive === true
+      && promo.reduction === 10
+      && promo.reservedByUid === null
+      && promo.reservedCommandeId === null
+      && promo.reservedAttemptId === null
+      && promo.reservedPaymentIntentId === null
+      && promo.reservedAt === null
+    );
+  }
+
+  await promoActive('REFUS10');
+  await ecrireCampagne('campagne-refus-promo', [{ ...ligneRoyale, quotaInitial: 2 }]);
+  const commandeRefusPromo = await ecrireCommande(uid, [
+    articleFlash('campagne-refus-promo', ligneRoyale, 1),
+  ]);
+  const refusPromo = await payer(token, commandeRefusPromo, 'invalid_request', 'REFUS10');
+  const commandeApresRefusPromo = (await db.collection('commandes').doc(commandeRefusPromo).get()).data();
+  const tentativeRefusPromo = commandeApresRefusPromo.paymentCreationAttempt;
+  const reservationRefusPromo = await reservationDe(tentativeRefusPromo.attemptId);
+  const promoApresRefus = (await db.collection('promo_codes').doc('REFUS10').get()).data();
+  const campagneApresRefusPromo = await campagneDe('campagne-refus-promo');
+  noter(
+    'invalid_request avec flash et promo',
+    refusPromo.status === 500
+      && tentativeRefusPromo.status === 'refused'
+      && !tentativeRefusPromo.paymentIntentId
+      && !commandeApresRefusPromo.stripePaymentIntentId
+      && !commandeApresRefusPromo.paymentCreationLock
+      && reservationRefusPromo.status === 'released'
+      && compteur(campagneApresRefusPromo, '101', '30ml').quantiteReservee === 0
+      && promoLiberee(promoApresRefus),
+    `statut ${tentativeRefusPromo.status}/${promoApresRefus?.status}`
+  );
+
+  const reprisePromoRefus = await payer(token, commandeRefusPromo, null, 'REFUS10');
+  const tentativeReprisePromo = (await db.collection('commandes').doc(commandeRefusPromo).get())
+    .data().paymentCreationAttempt;
+  const promoApresRepriseRefus = (await db.collection('promo_codes').doc('REFUS10').get()).data();
+  const reservationReprisePromo = await reservationDe(tentativeReprisePromo.attemptId);
+  const campagneApresReprisePromo = await campagneDe('campagne-refus-promo');
+  noter(
+    'nouvelle tentative avec le même code après refus Stripe',
+    reprisePromoRefus.status === 200
+      && tentativeReprisePromo.attemptId !== tentativeRefusPromo.attemptId
+      && tentativeReprisePromo.status === 'created'
+      && promoApresRepriseRefus.status === 'reserved'
+      && promoApresRepriseRefus.reservedAttemptId === tentativeReprisePromo.attemptId
+      && promoApresRepriseRefus.reservedAttemptId !== tentativeRefusPromo.attemptId
+      && promoApresRepriseRefus.reservedByUid === uid
+      && promoApresRepriseRefus.reservedCommandeId === commandeRefusPromo
+      && reservationReprisePromo.status === 'reserved'
+      && compteur(campagneApresReprisePromo, '101', '30ml').quantiteReservee === 1,
+    `${tentativeRefusPromo.attemptId}->${tentativeReprisePromo.attemptId}`
+  );
+
+  const ancienWebhookPromo = await envoyerWebhook(
+    'payment_intent.canceled',
+    intentDe(tentativeRefusPromo, {
+      uid,
+      commandeId: commandeRefusPromo,
+      recu: 0,
+    }),
+    'evt_ancien_refus_promo'
+  );
+  const evenementAncienPromo = await db.collection('stripe_webhook_events')
+    .doc('evt_ancien_refus_promo')
+    .get();
+  const promoApresAncienWebhook = (await db.collection('promo_codes').doc('REFUS10').get()).data();
+  const reservationApresAncienWebhook = await reservationDe(tentativeReprisePromo.attemptId);
+  const tentativeApresAncienWebhook = (await db.collection('commandes').doc(commandeRefusPromo).get())
+    .data().paymentCreationAttempt;
+  noter(
+    'ancien webhook après nouvelle tentative promo',
+    ancienWebhookPromo.status === 200
+      && evenementAncienPromo.data()?.status === 'rejected'
+      && tentativeApresAncienWebhook.attemptId === tentativeReprisePromo.attemptId
+      && tentativeApresAncienWebhook.status === 'created'
+      && promoApresAncienWebhook.reservedAttemptId === tentativeReprisePromo.attemptId
+      && reservationApresAncienWebhook.status === 'reserved'
+      && compteur(await campagneDe('campagne-refus-promo'), '101', '30ml').quantiteReservee === 1,
+    evenementAncienPromo.data()?.status
+  );
+
+  const scenariosPromoIncertains = [
+    ['connection', 'INCERTCONNECTION'],
+    ['timeout', 'INCERTTIMEOUT'],
+    ['idempotency', 'INCERTIDEMPOTENCY'],
+    ['api_error', 'INCERTAPIERROR'],
+    ['reponse_perdue', 'INCERTREPONSE'],
+  ];
+  await ecrireCampagne('campagne-promo-incertaine', [{ ...ligneRoyale, quotaInitial: 8 }]);
+  for (const [scenario, code] of scenariosPromoIncertains) {
+    await promoActive(code);
+    const commande = await ecrireCommande(uid, [
+      articleFlash('campagne-promo-incertaine', ligneRoyale, 1),
+    ], `-${scenario}-promo`);
+    const reponse = await payer(token, commande, scenario, code);
+    const tentative = (await db.collection('commandes').doc(commande).get())
+      .data().paymentCreationAttempt;
+    const reservation = await reservationDe(tentative.attemptId);
+    const promo = (await db.collection('promo_codes').doc(code).get()).data();
+    const nouvelEssai = await payer(token, commande, null, code);
+    noter(
+      `erreur ${scenario} conserve la promo`,
+      reponse.status === 500
+        && tentative.status === 'uncertain'
+        && !tentative.paymentIntentId
+        && reservation.status === 'reserved'
+        && promo.status === 'reserved'
+        && promo.reservedAttemptId === tentative.attemptId
+        && promo.reservedByUid === uid
+        && promo.reservedCommandeId === commande
+        && nouvelEssai.status === 409
+        && nouvelEssai.json?.error === 'TENTATIVE_PAIEMENT_A_VERIFIER',
+      `${reponse.status}/${tentative.status}/${promo.status}/${nouvelEssai.json?.error}`
+    );
+  }
+  const apresPromoIncertaine = await campagneDe('campagne-promo-incertaine');
+  noter(
+    'promos incertaines conservent le quota',
+    compteur(apresPromoIncertaine, '101', '30ml').quantiteReservee === scenariosPromoIncertains.length
+      && compteur(apresPromoIncertaine, '101', '30ml').quantiteConsommee === 0,
+    `reservee ${compteur(apresPromoIncertaine, '101', '30ml').quantiteReservee}`
+  );
+
+  await promoActive('ORDINAIRE10');
+  const commandeOrdinairePromo = await ecrireCommande(uid, [{
+    productId: '101',
+    contenance: '30ml',
+    quantite: 1,
+  }]);
+  const refusOrdinairePromo = await payer(token, commandeOrdinairePromo, 'invalid_request', 'ORDINAIRE10');
+  const tentativeOrdinairePromo = (await db.collection('commandes').doc(commandeOrdinairePromo).get())
+    .data().paymentCreationAttempt;
+  const promoOrdinaire = (await db.collection('promo_codes').doc('ORDINAIRE10').get()).data();
+  const reservationsOrdinairePromo = await reservationsCommande(commandeOrdinairePromo);
+  noter(
+    'commande ordinaire avec promo et invalid_request',
+    refusOrdinairePromo.status === 500
+      && tentativeOrdinairePromo.status === 'uncertain'
+      && tentativeOrdinairePromo.errorCode !== 'RESERVATION_PROMO_A_VERIFIER'
+      && promoOrdinaire.status === 'reserved'
+      && promoOrdinaire.reservedAttemptId === tentativeOrdinairePromo.attemptId
+      && reservationsOrdinairePromo.length === 0,
+    `${tentativeOrdinairePromo.status}/${promoOrdinaire.status}`
+  );
+
+  await db.collection('promo_codes').doc('CODEABSENT').delete().catch(() => {});
+  await ecrireCampagne('campagne-code-absent', [{ ...ligneRoyale, quotaInitial: 1 }]);
+  const commandeCodeAbsent = await ecrireCommande(uid, [
+    articleFlash('campagne-code-absent', ligneRoyale, 1),
+  ]);
+  const codeAbsent = await payer(token, commandeCodeAbsent, 'invalid_request', 'CODEABSENT');
+  const tentativeCodeAbsent = (await db.collection('commandes').doc(commandeCodeAbsent).get())
+    .data().paymentCreationAttempt;
+  noter(
+    'code promo absent avant paiement',
+    codeAbsent.status === 400
+      && codeAbsent.json?.error === 'CODE_PROMO_INVALIDE'
+      && !tentativeCodeAbsent
+      && compteur(await campagneDe('campagne-code-absent'), '101', '30ml').quantiteReservee === 0
+      && (await reservationsCommande(commandeCodeAbsent)).length === 0,
+    codeAbsent.json?.error
+  );
+
+  await db.collection('promo_codes').doc('AUTRE99').set({
+    isActive: true,
+    status: 'reserved',
+    reduction: 10,
+    reservedByUid: 'autre-client',
+    reservedCommandeId: 'autre-commande',
+    reservedAttemptId: 'autre-tentative',
+    reservedPaymentIntentId: null,
+    reservedAt: new Date(),
+  });
+  await ecrireCampagne('campagne-promo-autre', [{ ...ligneRoyale, quotaInitial: 1 }]);
+  const commandeAutrePromo = await ecrireCommande(uid, [
+    articleFlash('campagne-promo-autre', ligneRoyale, 1),
+  ]);
+  const promoAutreAvant = (await db.collection('promo_codes').doc('AUTRE99').get()).data();
+  const refusAutrePromo = await payer(token, commandeAutrePromo, 'invalid_request', 'AUTRE99');
+  const tentativeAutrePromo = (await db.collection('commandes').doc(commandeAutrePromo).get())
+    .data().paymentCreationAttempt;
+  const promoAutreApres = (await db.collection('promo_codes').doc('AUTRE99').get()).data();
+  noter(
+    'promo réservée par une autre tentative',
+    refusAutrePromo.status === 409
+      && refusAutrePromo.json?.error === 'CODE_PROMO_DEJA_RESERVE'
+      && !tentativeAutrePromo
+      && promoAutreApres.status === 'reserved'
+      && promoAutreApres.reservedAttemptId === 'autre-tentative'
+      && promoAutreApres.reservedByUid === promoAutreAvant.reservedByUid
+      && compteur(await campagneDe('campagne-promo-autre'), '101', '30ml').quantiteReservee === 0,
+    refusAutrePromo.json?.error
+  );
+
+  async function refusApresPerturbationPromo(code, campagneId, perturber) {
+    for (let essai = 1; essai <= 25; essai += 1) {
+      await promoActive(code);
+      await ecrireCampagne(campagneId, [{ ...ligneRoyale, quotaInitial: 1 }]);
+      const commandeId = await ecrireCommande(
+        uid,
+        [articleFlash(campagneId, ligneRoyale, 1)],
+        `-perturb-${essai}`
+      );
+      let injecte = false;
+      let perturbation = Promise.resolve();
+      const unsub = db.collection('commandes').doc(commandeId).onSnapshot((snap) => {
+        const attempt = snap.data()?.paymentCreationAttempt;
+        if (injecte || attempt?.status !== 'creating') return;
+        injecte = true;
+        perturbation = Promise.resolve()
+          .then(() => perturber(db.collection('promo_codes').doc(code)))
+          .then(() => db.collection('flash_sale_campaigns').doc(campagneId).update({
+            updatedAt: new Date(),
+          }))
+          .catch(() => {});
+      });
+      const reponse = await payer(token, commandeId, 'invalid_request', code);
+      unsub();
+      await perturbation;
+      const commande = (await db.collection('commandes').doc(commandeId).get()).data();
+      const tentative = commande.paymentCreationAttempt || null;
+      if (tentative?.errorCode === 'RESERVATION_PROMO_A_VERIFIER') {
+        return { reponse, commandeId, tentative, essai };
+      }
+    }
+    return null;
+  }
+
+  const promoDisparue = await refusApresPerturbationPromo(
+    'DISPARUE10',
+    'campagne-promo-disparue',
+    (promoRef) => promoRef.delete()
+  );
+  const etatPromoDisparue = promoDisparue
+    ? await db.collection('promo_codes').doc('DISPARUE10').get()
+    : null;
+  const quotaPromoDisparue = await campagneDe('campagne-promo-disparue');
+  noter(
+    'promo absente pendant le refus Stripe',
+    Boolean(promoDisparue)
+      && promoDisparue.reponse.status === 500
+      && promoDisparue.tentative.status === 'uncertain'
+      && promoDisparue.tentative.errorCode === 'RESERVATION_PROMO_A_VERIFIER'
+      && !etatPromoDisparue.exists
+      && (await reservationDe(promoDisparue.tentative.attemptId)).status === 'reserved'
+      && compteur(quotaPromoDisparue, '101', '30ml').quantiteReservee === 1
+      && compteur(quotaPromoDisparue, '101', '30ml').quantiteConsommee === 0,
+    promoDisparue ? `essai ${promoDisparue.essai}` : 'injection impossible'
+  );
+
+  const promoEtrangere = await refusApresPerturbationPromo(
+    'ETRANGERE10',
+    'campagne-promo-etrangere',
+    (promoRef) => promoRef.update({ reservedAttemptId: 'autre-tentative' })
+  );
+  const etatPromoEtrangere = promoEtrangere
+    ? (await db.collection('promo_codes').doc('ETRANGERE10').get()).data()
+    : null;
+  const quotaPromoEtrangere = await campagneDe('campagne-promo-etrangere');
+  noter(
+    'promo d’une autre tentative pendant le refus Stripe',
+    Boolean(promoEtrangere)
+      && promoEtrangere.reponse.status === 500
+      && promoEtrangere.tentative.status === 'uncertain'
+      && promoEtrangere.tentative.errorCode === 'RESERVATION_PROMO_A_VERIFIER'
+      && etatPromoEtrangere.status === 'reserved'
+      && etatPromoEtrangere.reservedAttemptId === 'autre-tentative'
+      && (await reservationDe(promoEtrangere.tentative.attemptId)).status === 'reserved'
+      && compteur(quotaPromoEtrangere, '101', '30ml').quantiteReservee === 1
+      && compteur(quotaPromoEtrangere, '101', '30ml').quantiteConsommee === 0,
+    promoEtrangere ? `essai ${promoEtrangere.essai}` : 'injection impossible'
+  );
+
   const vente = await db.collection('flash_sales').doc('active_sale').get();
   const produit = await db.collection('produits').doc('101').get();
   noter(
