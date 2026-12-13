@@ -12,6 +12,10 @@ const {
   construireProjectionActiveSale,
   creerCampagneBrouillon,
   archiverCampagne,
+  publierCampagneBrouillon,
+  retirerProjectionFlash,
+  deciderConsommationFlash,
+  deciderLiberationFlash,
   listerCampagnes,
   lireCampagne,
 } = require('./flashCampaigns.js');
@@ -28,8 +32,12 @@ function creerFausseBase(documentsInitiaux = {}) {
   const docs = new Map(
     Object.entries(documentsInitiaux).map(([chemin, valeur]) => [chemin, cloner(valeur)])
   );
+  const versions = new Map();
   const historique = [];
   let ouverte = false;
+  let enVol = 0;
+  let conflits = 0;
+  let ecritureInterdite = null;
 
   function poser(chemin, valeur) {
     docs.set(chemin, cloner(valeur));
@@ -42,6 +50,32 @@ function creerFausseBase(documentsInitiaux = {}) {
 
   function reference(collection, id) {
     return { path: `${collection}/${id}`, id, collection };
+  }
+
+  function documentsDe(collection) {
+    const trouves = [];
+    const prefixe = `${collection}/`;
+    for (const [chemin, valeur] of docs) {
+      if (!chemin.startsWith(prefixe)) continue;
+      const id = chemin.slice(prefixe.length);
+      if (id.includes('/')) continue;
+      trouves.push({ chemin, id, valeur });
+    }
+    return trouves;
+  }
+
+  function signatureRequete(requete) {
+    return documentsDe(requete.collection)
+      .filter((doc) => doc.valeur?.[requete.champ] === requete.valeur)
+      .map((doc) => `${doc.id}@${versions.get(doc.chemin) || 0}`)
+      .sort()
+      .join('|');
+  }
+
+  function pause() {
+    return new Promise((resolve) => {
+      setImmediate(resolve);
+    });
   }
 
   const db = {
@@ -58,88 +92,182 @@ function creerFausseBase(documentsInitiaux = {}) {
           }
           return reference(nom, id);
         },
+        where(champ, operateur, valeur) {
+          if (operateur !== '==') {
+            throw new Error('Opérateur de test non pris en charge');
+          }
+          return {
+            estRequete: true,
+            path: nom,
+            collection: nom,
+            champ,
+            valeur,
+          };
+        },
         async get() {
           historique.push([{ type: 'query', path: nom }]);
-          const trouves = [];
-          for (const [chemin, valeur] of docs) {
-            const prefixe = `${nom}/`;
-            if (!chemin.startsWith(prefixe)) continue;
-            const id = chemin.slice(prefixe.length);
-            if (id.includes('/')) continue;
-            trouves.push({
-              id,
-              data() {
-                return cloner(valeur);
-              },
-            });
-          }
+          const trouves = documentsDe(nom).map((doc) => ({
+            id: doc.id,
+            data() {
+              return cloner(doc.valeur);
+            },
+          }));
           return { docs: trouves, size: trouves.length };
         },
       };
     },
     async runTransaction(operation) {
-      const operations = [];
-      const enAttente = [];
-      let ecritureCommencee = false;
+      enVol += 1;
+      try {
+        await pause();
+        for (let essai = 0; essai < 5; essai += 1) {
+          const operations = [];
+          const enAttente = [];
+          const versionsLues = new Map();
+          const requetesLues = [];
+          let ecritureCommencee = false;
 
-      const transaction = {
-        async get(ref) {
-          if (ecritureCommencee) {
-            const error = new Error('Lecture Firestore après une écriture');
-            error.code = 'LECTURE_APRES_ECRITURE';
-            throw error;
-          }
-          operations.push({ type: 'read', path: ref.path });
-          const valeur = docs.get(ref.path);
-          return {
-            exists: valeur !== undefined,
-            id: ref.id,
-            data() {
-              return valeur === undefined ? undefined : cloner(valeur);
+          const transaction = {
+            async get(cible) {
+              if (ecritureCommencee) {
+                const error = new Error('Lecture Firestore après une écriture');
+                error.code = 'LECTURE_APRES_ECRITURE';
+                throw error;
+              }
+              await pause();
+              if (cible && cible.estRequete) {
+                operations.push({ type: 'read', path: cible.path });
+                const trouves = documentsDe(cible.collection)
+                  .filter((doc) => doc.valeur?.[cible.champ] === cible.valeur);
+                for (const doc of trouves) {
+                  versionsLues.set(doc.chemin, versions.get(doc.chemin) || 0);
+                }
+                requetesLues.push({
+                  collection: cible.collection,
+                  champ: cible.champ,
+                  valeur: cible.valeur,
+                  signature: signatureRequete(cible),
+                });
+                return {
+                  empty: trouves.length === 0,
+                  size: trouves.length,
+                  docs: trouves.map((doc) => ({
+                    id: doc.id,
+                    data() {
+                      return cloner(doc.valeur);
+                    },
+                  })),
+                };
+              }
+              operations.push({ type: 'read', path: cible.path });
+              versionsLues.set(cible.path, versions.get(cible.path) || 0);
+              const valeur = docs.get(cible.path);
+              return {
+                exists: valeur !== undefined,
+                id: cible.id,
+                data() {
+                  return valeur === undefined ? undefined : cloner(valeur);
+                },
+              };
+            },
+            create(ref, data) {
+              ecritureCommencee = true;
+              operations.push({ type: 'create', path: ref.path });
+              if (docs.has(ref.path) || enAttente.some((item) => item.path === ref.path)) {
+                const error = new Error('Le document existe déjà');
+                error.code = 'ALREADY_EXISTS';
+                throw error;
+              }
+              enAttente.push({ kind: 'create', path: ref.path, data: cloner(data) });
+            },
+            set(ref, data) {
+              if (ecritureInterdite === 'set') {
+                ecritureInterdite = null;
+                const error = new Error('Écriture interrompue');
+                error.code = 'ECRITURE_INTERROMPUE';
+                throw error;
+              }
+              ecritureCommencee = true;
+              operations.push({ type: 'set', path: ref.path });
+              enAttente.push({ kind: 'set', path: ref.path, data: cloner(data) });
+            },
+            update(ref, data) {
+              ecritureCommencee = true;
+              operations.push({ type: 'update', path: ref.path });
+              if (!docs.has(ref.path)) {
+                const error = new Error('Document introuvable');
+                error.code = 'NOT_FOUND';
+                throw error;
+              }
+              enAttente.push({ kind: 'update', path: ref.path, data: cloner(data) });
+            },
+            delete(ref) {
+              ecritureCommencee = true;
+              operations.push({ type: 'delete', path: ref.path });
+              enAttente.push({ kind: 'delete', path: ref.path });
             },
           };
-        },
-        create(ref, data) {
-          ecritureCommencee = true;
-          operations.push({ type: 'create', path: ref.path });
-          if (docs.has(ref.path) || enAttente.some((item) => item.path === ref.path)) {
-            const error = new Error('Le document existe déjà');
-            error.code = 'ALREADY_EXISTS';
-            throw error;
-          }
-          enAttente.push({ kind: 'create', path: ref.path, data: cloner(data) });
-        },
-        update(ref, data) {
-          ecritureCommencee = true;
-          operations.push({ type: 'update', path: ref.path });
-          if (!docs.has(ref.path)) {
-            const error = new Error('Document introuvable');
-            error.code = 'NOT_FOUND';
-            throw error;
-          }
-          enAttente.push({ kind: 'update', path: ref.path, data: cloner(data) });
-        },
-      };
 
-      try {
-        const resultat = await operation(transaction);
-        for (const item of enAttente) {
-          if (item.kind === 'create') {
-            docs.set(item.path, item.data);
-          } else {
-            docs.set(item.path, { ...docs.get(item.path), ...item.data });
+          let resultat;
+          try {
+            resultat = await operation(transaction);
+          } catch (error) {
+            historique.push(operations);
+            throw error;
           }
+
+          if (enVol > 1) {
+            await pause();
+          }
+
+          const conflit = requetesLues.some((requete) => (
+            signatureRequete(requete) !== requete.signature
+          )) || [...versionsLues].some(([chemin, version]) => (
+            (versions.get(chemin) || 0) !== version
+          ));
+
+          if (conflit) {
+            conflits += 1;
+            operations.push({ type: 'conflict', path: 'transaction' });
+            historique.push(operations);
+            continue;
+          }
+
+          for (const item of enAttente) {
+            if (item.kind === 'delete') {
+              docs.delete(item.path);
+            } else if (item.kind === 'update') {
+              docs.set(item.path, { ...docs.get(item.path), ...item.data });
+            } else {
+              docs.set(item.path, item.data);
+            }
+            versions.set(item.path, (versions.get(item.path) || 0) + 1);
+          }
+          historique.push(operations);
+          return resultat;
         }
-        historique.push(operations);
-        return resultat;
-      } catch (error) {
-        historique.push(operations);
+
+        const error = new Error('Transaction abandonnée après plusieurs conflits');
+        error.code = 'TRANSACTION_CONFLIT';
         throw error;
+      } finally {
+        enVol -= 1;
       }
     },
   };
 
-  return { db, poser, lireChemin, historique };
+  return {
+    db,
+    poser,
+    lireChemin,
+    historique,
+    lireConflits() {
+      return conflits;
+    },
+    interrompreProchaineEcriture(type) {
+      ecritureInterdite = type;
+    },
+  };
 }
 
 function baseProtegee() {
@@ -208,15 +336,31 @@ function verifierZoneIntouchable(base) {
     stockLeft: 7,
     produitsDetail: [{ productId: '101' }],
   });
+  verifierStockIntact(base);
+}
+
+function verifierStockIntact(base) {
   assert.deepEqual(base.lireChemin('produits/101'), {
     stock: 100,
     stockInfini: true,
   });
+  assert.equal(
+    base.historique.some((operations) => operations.some((operation) => (
+      String(operation.path || '').startsWith('produits')
+      || String(operation.path || '').startsWith('stock')
+    ))),
+    false
+  );
 }
 
 function operationsSansLectureApresEcriture(operations) {
   const premiereEcriture = operations.findIndex(
-    (operation) => operation.type === 'create' || operation.type === 'update'
+    (operation) => (
+      operation.type === 'create'
+      || operation.type === 'update'
+      || operation.type === 'set'
+      || operation.type === 'delete'
+    )
   );
   if (premiereEcriture === -1) return;
   const lectureApres = operations.slice(premiereEcriture + 1).some(
@@ -265,6 +409,15 @@ test('les droits administrateur sont exigés avant tout accès', async () => {
       db: { collection() { appels.push('read'); } },
       adminUid: undefined,
       campaignId: 'campagne-1',
+    }),
+    () => publierCampagneBrouillon({
+      db: { collection() { appels.push('publish'); } },
+      adminUid: ' ',
+      campaignId: 'campagne-1',
+    }),
+    () => retirerProjectionFlash({
+      db: { collection() { appels.push('delete'); } },
+      adminUid: '',
     }),
   ];
 
@@ -588,6 +741,433 @@ test('la lecture et la liste restent limitées aux campagnes', async () => {
   assert.equal(absente.status, 404);
 });
 
+function publier(base, campaignId, maintenantMs = 1_700_000_000_000) {
+  return publierCampagneBrouillon({
+    db: base.db,
+    adminUid: ADMIN,
+    campaignId,
+    maintenantMs,
+  });
+}
+
+test('publie un brouillon avec une date serveur et la projection exacte', async () => {
+  const base = baseProtegee();
+  const campagne = await creerCampagneBrouillon(demande(base));
+  const instant = 1_700_000_000_000;
+  const fin = instant + 24 * 60 * 60 * 1000;
+
+  const resultat = await publier(base, campagne.campaignId, instant);
+
+  assert.equal(resultat.campagne.status, 'active');
+  assert.equal(resultat.campagne.published, true);
+  assert.equal(resultat.campagne.endTimestamp, fin);
+  assert.equal(resultat.campagne.publishedBy, ADMIN);
+  assert.equal(resultat.campagne.publishedAt.getTime(), instant);
+  assert.equal(resultat.campagne.produitsDetail[0].quantiteReservee, 0);
+  assert.equal(resultat.campagne.produitsDetail[0].quantiteConsommee, 0);
+  assert.equal(resultat.campagne.produitsDetail[0].quotaInitial, campagne.produitsDetail[0].quotaInitial);
+  assert.deepEqual(resultat.projection, construireProjectionActiveSale(resultat.campagne));
+  assert.deepEqual(base.lireChemin('flash_sales/active_sale'), resultat.projection);
+
+  const stockee = base.lireChemin('flash_sale_campaigns/campagne-1');
+  assert.equal(stockee.status, 'active');
+  assert.equal(stockee.endTimestamp, fin);
+  assert.equal(stockee.produitsDetail[0].quantiteReservee, 0);
+  assert.deepEqual(
+    base.historique.at(-1).map((operation) => operation.type),
+    ['read', 'read', 'read', 'update', 'set']
+  );
+  operationsSansLectureApresEcriture(base.historique.at(-1));
+  verifierStockIntact(base);
+});
+
+test('une campagne fermée, déjà publiée ou seconde active n\'est pas réécrite', async () => {
+  const base = baseProtegee();
+  const campagne = await creerCampagneBrouillon(demande(base));
+  await archiverCampagne({
+    db: base.db,
+    adminUid: ADMIN,
+    campaignId: campagne.campaignId,
+  });
+  const fermee = base.lireChemin('flash_sale_campaigns/campagne-1');
+
+  const fermeture = await rejet(publier(base, campagne.campaignId));
+  assert.equal(fermeture.code, 'CAMPAGNE_FERMEE_NON_PUBLIABLE');
+  assert.equal(fermeture.status, 409);
+  assert.deepEqual(base.lireChemin('flash_sale_campaigns/campagne-1'), fermee);
+  assert.deepEqual(base.historique.at(-1).map((operation) => operation.type), ['read', 'read', 'read']);
+  verifierZoneIntouchable(base);
+
+  const brouillon = await creerCampagneBrouillon(demande(base, {
+    genererIdentifiant: identifiants('campagne-2', 'flash-campagne-2', 'flash-ligne-2'),
+  }));
+  const premiere = await publier(base, brouillon.campaignId);
+  const fin = premiere.campagne.endTimestamp;
+  const republication = await rejet(publier(base, brouillon.campaignId, fin));
+  assert.equal(republication.code, 'CAMPAGNE_DEJA_PUBLIEE');
+  assert.equal(base.lireChemin('flash_sale_campaigns/campagne-2').endTimestamp, fin);
+  assert.deepEqual(base.historique.at(-1).map((operation) => operation.type), ['read', 'read', 'read']);
+
+  const autre = await creerCampagneBrouillon(demande(base, {
+    genererIdentifiant: identifiants('campagne-3', 'flash-campagne-3', 'flash-ligne-3'),
+  }));
+  const concurrence = await rejet(publier(base, autre.campaignId));
+  assert.equal(concurrence.code, 'CAMPAGNE_ACTIVE_EXISTANTE');
+  assert.equal(base.lireChemin('flash_sale_campaigns/campagne-3').status, 'draft');
+  assert.equal(base.lireChemin('flash_sales/active_sale').campaignId, 'campagne-2');
+  verifierStockIntact(base);
+});
+
+test('deux publications simultanées n\'activent qu\'une campagne', async () => {
+  const base = baseProtegee();
+  const premiere = await creerCampagneBrouillon(demande(base));
+  const seconde = await creerCampagneBrouillon(demande(base, {
+    genererIdentifiant: identifiants('campagne-2', 'flash-campagne-2', 'flash-ligne-2'),
+  }));
+
+  const course = await Promise.allSettled([
+    publier(base, premiere.campaignId),
+    publier(base, seconde.campaignId),
+  ]);
+  const reussites = course.filter((item) => item.status === 'fulfilled');
+  const echecs = course.filter((item) => item.status === 'rejected');
+
+  assert.equal(reussites.length, 1);
+  assert.equal(echecs.length, 1);
+  assert.equal(echecs[0].reason.code, 'CAMPAGNE_ACTIVE_EXISTANTE');
+  assert.ok(base.lireConflits() >= 1);
+
+  const actives = ['campagne-1', 'campagne-2'].filter((id) => {
+    const campagne = base.lireChemin(`flash_sale_campaigns/${id}`);
+    return campagne.status === 'active' && campagne.published === true;
+  });
+  assert.deepEqual(actives, [reussites[0].value.campagne.campaignId]);
+  assert.equal(
+    base.lireChemin('flash_sales/active_sale').campaignId,
+    reussites[0].value.campagne.campaignId
+  );
+  verifierStockIntact(base);
+});
+
+test('le retrait de projection refuse une campagne payable et une course avec publication', async () => {
+  const base = baseProtegee();
+  const campagne = await creerCampagneBrouillon(demande(base));
+  const instant = 1_700_000_000_000;
+  await publier(base, campagne.campaignId, instant);
+  const projection = base.lireChemin('flash_sales/active_sale');
+
+  const refus = await rejet(retirerProjectionFlash({
+    db: base.db,
+    adminUid: ADMIN,
+    maintenantMs: instant,
+  }));
+  assert.equal(refus.code, 'PROJECTION_PROTEGEE');
+  assert.equal(refus.status, 409);
+  assert.deepEqual(base.lireChemin('flash_sales/active_sale'), projection);
+  assert.deepEqual(base.historique.at(-1).map((operation) => operation.type), ['read', 'read']);
+  verifierStockIntact(base);
+
+  const courseBase = baseProtegee();
+  const concurrente = await creerCampagneBrouillon(demande(courseBase));
+  const course = await Promise.allSettled([
+    publier(courseBase, concurrente.campaignId, instant),
+    retirerProjectionFlash({
+      db: courseBase.db,
+      adminUid: ADMIN,
+      maintenantMs: instant,
+    }),
+  ]);
+  const publication = course[0];
+  const suppression = course[1];
+
+  assert.equal(publication.status, 'fulfilled');
+  assert.equal(publication.value.campagne.status, 'active');
+  assert.equal(
+    courseBase.lireChemin('flash_sales/active_sale').campaignId,
+    concurrente.campaignId
+  );
+  if (suppression.status === 'rejected') {
+    assert.equal(suppression.reason.code, 'PROJECTION_PROTEGEE');
+  }
+  assert.ok(courseBase.lireConflits() >= 1);
+  verifierStockIntact(courseBase);
+});
+
+test('une durée stockée illisible ne publie pas', async () => {
+  const base = baseProtegee();
+  base.poser('flash_sale_campaigns/duree-fausse', {
+    campaignId: 'duree-fausse',
+    status: 'draft',
+    published: false,
+    dureeHeures: 0,
+    produitsDetail: [{ productId: '101', contenance: '50ml', quotaInitial: 1, quantiteReservee: 0, quantiteConsommee: 0 }],
+  });
+
+  const error = await rejet(publier(base, 'duree-fausse'));
+  assert.equal(error.code, 'DUREE_INVALIDE');
+  assert.equal(error.status, 400);
+  assert.equal(base.lireChemin('flash_sale_campaigns/duree-fausse').status, 'draft');
+  verifierZoneIntouchable(base);
+});
+
+function ligneQuota(quantiteReservee, quantiteConsommee) {
+  return {
+    productId: '101',
+    contenance: '50ml',
+    quotaInitial: 5,
+    quantiteReservee,
+    quantiteConsommee,
+    prixFlash: 90,
+    prixNormal: 99.99,
+  };
+}
+
+function poserActive(base, id, champs = {}) {
+  const document = {
+    campaignId: id,
+    flashId: `flash-${id}`,
+    status: 'active',
+    published: champs.published !== false,
+    dureeHeures: 24,
+    produitsDetail: champs.produitsDetail || [ligneQuota(2, 1)],
+    publishedBy: 'autre-admin',
+  };
+  if (Object.prototype.hasOwnProperty.call(champs, 'endTimestamp')) {
+    document.endTimestamp = champs.endTimestamp;
+  }
+  base.poser(`flash_sale_campaigns/${id}`, document);
+}
+
+test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvelle est publiée', async () => {
+  const base = baseProtegee();
+  const instant = 1_700_000_000_000;
+  const produits = [ligneQuota(2, 1)];
+  poserActive(base, 'expiree', { endTimestamp: instant - 1, produitsDetail: produits });
+  poserActive(base, 'non-publiee', {
+    endTimestamp: instant - 1,
+    published: false,
+    produitsDetail: [ligneQuota(4, 0)],
+  });
+  base.poser('flash_sale_reservations/tentative-1', {
+    status: 'reserved',
+    campaignId: 'expiree',
+    marqueur: 'reservation-intacte',
+  });
+  const brouillon = await creerCampagneBrouillon(demande(base, {
+    genererIdentifiant: identifiants('campagne-nouvelle', 'flash-nouvelle', 'ligne-nouvelle'),
+  }));
+
+  const resultat = await publier(base, brouillon.campaignId, instant);
+  const expiree = base.lireChemin('flash_sale_campaigns/expiree');
+
+  assert.equal(expiree.status, 'closed');
+  assert.equal(expiree.published, false);
+  assert.equal(expiree.closedBy, ADMIN);
+  assert.equal(expiree.closedAt.getTime(), instant);
+  assert.deepEqual(expiree.produitsDetail, produits);
+  assert.equal(base.lireChemin('flash_sale_campaigns/non-publiee').status, 'active');
+  assert.deepEqual(
+    base.lireChemin('flash_sale_reservations/tentative-1'),
+    { status: 'reserved', campaignId: 'expiree', marqueur: 'reservation-intacte' }
+  );
+  assert.equal(resultat.campagne.status, 'active');
+  assert.equal(resultat.campagne.endTimestamp, instant + 24 * 60 * 60 * 1000);
+  assert.deepEqual(base.lireChemin('flash_sales/active_sale'), resultat.projection);
+  assert.deepEqual(
+    base.historique.at(-1).map((operation) => operation.type),
+    ['read', 'read', 'read', 'update', 'update', 'set']
+  );
+  operationsSansLectureApresEcriture(base.historique.at(-1));
+  verifierStockIntact(base);
+
+  const reservation = {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'tentative-1',
+    currency: 'eur',
+    status: 'reserved',
+    montantCents: 9000,
+    campaignId: 'expiree',
+    paymentIntentId: 'pi_expiree',
+    lignes: [{ productId: '101', contenance: '50ml', quantite: 1 }],
+  };
+  const consommation = deciderConsommationFlash({
+    reservation,
+    campagne: expiree,
+    uid: reservation.uid,
+    commandeId: reservation.commandeId,
+    attemptId: reservation.attemptId,
+    paymentIntentId: reservation.paymentIntentId,
+    montantRecu: 9000,
+    currency: 'eur',
+  });
+  const liberation = deciderLiberationFlash({
+    reservation,
+    campagne: expiree,
+    uid: reservation.uid,
+    commandeId: reservation.commandeId,
+    attemptId: reservation.attemptId,
+    paymentIntentId: reservation.paymentIntentId,
+    montantIntent: 9000,
+    currency: 'eur',
+  });
+
+  assert.equal(consommation.action, 'consommer');
+  assert.equal(consommation.produitsDetail[0].quantiteReservee, 1);
+  assert.equal(consommation.produitsDetail[0].quantiteConsommee, 2);
+  assert.equal(liberation.action, 'liberer');
+  assert.equal(liberation.produitsDetail[0].quantiteReservee, 1);
+  assert.deepEqual(base.lireChemin('flash_sale_campaigns/expiree').produitsDetail, produits);
+});
+
+test('une campagne payable ou à date illisible bloque sans fermeture partielle', async () => {
+  const instant = 1_700_000_000_000;
+  const cas = [
+    {
+      nom: 'payable',
+      endTimestamp: instant + 60_000,
+      code: 'CAMPAGNE_ACTIVE_EXISTANTE',
+    },
+    {
+      nom: 'absente',
+      endTimestamp: undefined,
+      code: 'EXPIRATION_INDETERMINEE',
+    },
+    {
+      nom: 'nulle',
+      endTimestamp: null,
+      code: 'EXPIRATION_INDETERMINEE',
+    },
+    {
+      nom: 'texte',
+      endTimestamp: '1700000000000',
+      code: 'EXPIRATION_INDETERMINEE',
+    },
+    {
+      nom: 'infinie',
+      endTimestamp: Number.POSITIVE_INFINITY,
+      code: 'EXPIRATION_INDETERMINEE',
+    },
+  ];
+
+  for (const item of cas) {
+    const base = baseProtegee();
+    const produits = [ligneQuota(2, 1)];
+    const champs = {
+      endTimestamp: item.endTimestamp,
+      produitsDetail: produits,
+    };
+    if (item.nom === 'absente') {
+      delete champs.endTimestamp;
+    }
+    poserActive(base, `ancienne-${item.nom}`, champs);
+    poserActive(base, 'expiree-voisine', {
+      endTimestamp: instant - 1,
+      produitsDetail: [ligneQuota(3, 1)],
+    });
+    const brouillon = await creerCampagneBrouillon(demande(base, {
+      genererIdentifiant: identifiants(`brouillon-${item.nom}`, `flash-${item.nom}`, `ligne-${item.nom}`),
+    }));
+    const avantAncienne = base.lireChemin(`flash_sale_campaigns/ancienne-${item.nom}`);
+    const avantVoisine = base.lireChemin('flash_sale_campaigns/expiree-voisine');
+    const avantProjection = base.lireChemin('flash_sales/active_sale');
+
+    const error = await rejet(publier(base, brouillon.campaignId, instant));
+
+    assert.equal(error.code, item.code, item.nom);
+    assert.equal(error.status, 409);
+    assert.deepEqual(base.lireChemin(`flash_sale_campaigns/ancienne-${item.nom}`), avantAncienne);
+    assert.deepEqual(base.lireChemin('flash_sale_campaigns/expiree-voisine'), avantVoisine);
+    assert.equal(base.lireChemin(`flash_sale_campaigns/${brouillon.campaignId}`).status, 'draft');
+    assert.deepEqual(base.lireChemin('flash_sales/active_sale'), avantProjection);
+    assert.equal(
+      base.historique.at(-1).every((operation) => operation.type === 'read'),
+      true,
+      item.nom
+    );
+    verifierStockIntact(base);
+  }
+
+  const incoherent = baseProtegee();
+  poserActive(incoherent, 'future-vide', {
+    endTimestamp: instant + 60_000,
+    produitsDetail: [],
+  });
+  const brouillonIncoherent = await creerCampagneBrouillon(demande(incoherent, {
+    genererIdentifiant: identifiants('brouillon-incoherent', 'flash-incoherent', 'ligne-incoherent'),
+  }));
+  const avantIncoherente = incoherent.lireChemin('flash_sale_campaigns/future-vide');
+  const erreurIncoherente = await rejet(publier(
+    incoherent,
+    brouillonIncoherent.campaignId,
+    instant
+  ));
+  assert.equal(erreurIncoherente.code, 'CAMPAGNE_ACTIVE_INCOHERENTE');
+  assert.deepEqual(incoherent.lireChemin('flash_sale_campaigns/future-vide'), avantIncoherente);
+  verifierStockIntact(incoherent);
+});
+
+test('une réservation concurrente et une écriture interrompue ne perdent aucun quota', async () => {
+  const instant = 1_700_000_000_000;
+  const base = baseProtegee();
+  poserActive(base, 'expiree', {
+    endTimestamp: instant - 1,
+    produitsDetail: [ligneQuota(2, 1)],
+  });
+  const brouillon = await creerCampagneBrouillon(demande(base, {
+    genererIdentifiant: identifiants('campagne-course', 'flash-course', 'ligne-course'),
+  }));
+  const refExpiree = base.db.collection('flash_sale_campaigns').doc('expiree');
+
+  const course = await Promise.all([
+    publier(base, brouillon.campaignId, instant),
+    base.db.runTransaction(async (transaction) => {
+      const snap = await transaction.get(refExpiree);
+      const produitsDetail = snap.data().produitsDetail.map((ligne) => ({ ...ligne }));
+      produitsDetail[0] = {
+        ...produitsDetail[0],
+        quantiteReservee: produitsDetail[0].quantiteReservee + 1,
+      };
+      transaction.update(refExpiree, { produitsDetail });
+    }),
+  ]);
+
+  const expiree = base.lireChemin('flash_sale_campaigns/expiree');
+  assert.equal(course[0].campagne.status, 'active');
+  assert.equal(expiree.status, 'closed');
+  assert.equal(expiree.published, false);
+  assert.equal(expiree.produitsDetail[0].quotaInitial, 5);
+  assert.equal(expiree.produitsDetail[0].quantiteReservee, 3);
+  assert.equal(expiree.produitsDetail[0].quantiteConsommee, 1);
+  assert.ok(base.lireConflits() >= 1);
+  verifierStockIntact(base);
+
+  const interrompue = baseProtegee();
+  const produits = [ligneQuota(2, 1)];
+  poserActive(interrompue, 'expiree', {
+    endTimestamp: instant - 1,
+    produitsDetail: produits,
+  });
+  const brouillonInterrompu = await creerCampagneBrouillon(demande(interrompue, {
+    genererIdentifiant: identifiants('campagne-stop', 'flash-stop', 'ligne-stop'),
+  }));
+  const avantExpiree = interrompue.lireChemin('flash_sale_campaigns/expiree');
+  const avantBrouillon = interrompue.lireChemin(`flash_sale_campaigns/${brouillonInterrompu.campaignId}`);
+  const avantProjection = interrompue.lireChemin('flash_sales/active_sale');
+  interrompue.interrompreProchaineEcriture('set');
+
+  const erreur = await rejet(publier(interrompue, brouillonInterrompu.campaignId, instant));
+
+  assert.equal(erreur.code, 'ECRITURE_INTERROMPUE');
+  assert.deepEqual(interrompue.lireChemin('flash_sale_campaigns/expiree'), avantExpiree);
+  assert.deepEqual(
+    interrompue.lireChemin(`flash_sale_campaigns/${brouillonInterrompu.campaignId}`),
+    avantBrouillon
+  );
+  assert.deepEqual(interrompue.lireChemin('flash_sales/active_sale'), avantProjection);
+  verifierStockIntact(interrompue);
+});
+
 test('les routes admin et la publication sont bien branchées dans server.js', () => {
   const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
   const debut = source.indexOf('// ⚡ GESTION DES VENTES FLASH (ADMIN)');
@@ -600,6 +1180,7 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
     "app.post('/admin/flash-campaigns', requireAdmin",
     "app.get('/admin/flash-campaigns', requireAdmin",
     "app.get('/admin/flash-campaigns/:campaignId', requireAdmin",
+    "app.post('/admin/flash-campaigns/:campaignId/publish', requireAdmin",
     "app.post('/admin/flash-campaigns/:campaignId/close', requireAdmin",
   ];
 
@@ -624,10 +1205,41 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
   assert.equal(nouvellesRoutes.includes('active_sale'), false);
   assert.equal(nouvellesRoutes.includes('flash_sales'), false);
 
+  const suppression = bloc.slice(bloc.indexOf("app.delete('/admin/flash-sale'"));
+  assert.equal(suppression.includes('retirerProjectionFlash'), true);
+  assert.equal(suppression.includes('active_sale'), false);
+  assert.equal(suppression.includes('publierCampagneBrouillon'), false);
+
   const moduleSource = fs.readFileSync(path.join(dossier, 'flashCampaigns.js'), 'utf8');
-  assert.equal(moduleSource.includes('active_sale'), false);
-  assert.equal(moduleSource.includes('flash_sales'), false);
+  const publicationModule = moduleSource.slice(
+    moduleSource.indexOf('async function publierCampagneBrouillon'),
+    moduleSource.indexOf('async function listerCampagnes')
+  );
+  assert.equal(publicationModule.includes('active_sale'), true);
+  assert.equal(publicationModule.includes('construireProjectionActiveSale'), true);
+  assert.equal(publicationModule.includes('runTransaction'), true);
+  assert.equal(publicationModule.includes('collection(\'produits\')'), false);
+  assert.equal(publicationModule.includes('stock_global'), false);
+  assert.equal(publicationModule.includes('stripe'), false);
+  assert.equal(publicationModule.includes('flash_sale_reservations'), false);
   assert.equal(moduleSource.includes('prod.prix'), false);
-  assert.equal(moduleSource.includes('.delete('), false);
   assert.equal(moduleSource.includes('prixParContenance.cjs'), true);
+
+  const reservation = moduleSource.slice(
+    moduleSource.indexOf('function preparerReservationFlash'),
+    moduleSource.indexOf('function deciderConsommationFlash')
+  );
+  assert.equal(reservation.includes('active_sale'), false);
+  assert.equal(reservation.includes('construireProjectionActiveSale'), false);
+
+  const paiement = source.slice(
+    source.indexOf('function creationStripeDefinitivementAbsente'),
+    source.indexOf('// ⚡ GESTION DES VENTES FLASH (ADMIN)')
+  );
+  assert.equal(paiement.includes('function creationStripeDefinitivementAbsente'), true);
+  assert.equal(paiement.includes('stripe_webhook_events'), true);
+  assert.equal(paiement.includes('payment_intent.succeeded'), true);
+  assert.equal(paiement.includes('payment_intent.canceled'), true);
+  assert.equal(paiement.includes('publierCampagneBrouillon'), false);
+  assert.equal(paiement.includes('retirerProjectionFlash'), false);
 });

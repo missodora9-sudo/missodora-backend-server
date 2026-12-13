@@ -260,6 +260,8 @@ try {
     ['GET', '/admin/flash-campaigns'],
     ['GET', '/admin/flash-campaigns/inconnue'],
     ['POST', '/admin/flash-campaigns/inconnue/close'],
+    ['POST', '/admin/flash-campaigns/inconnue/publish'],
+    ['DELETE', '/admin/flash-sale'],
     ['POST', '/admin/flash-sale'],
   ];
 
@@ -277,6 +279,8 @@ try {
     ['GET', '/admin/flash-campaigns'],
     ['GET', '/admin/flash-campaigns/inconnue'],
     ['POST', '/admin/flash-campaigns/inconnue/close'],
+    ['POST', '/admin/flash-campaigns/inconnue/publish'],
+    ['DELETE', '/admin/flash-sale'],
     ['POST', '/admin/flash-sale'],
   ];
 
@@ -402,6 +406,220 @@ try {
     'active_sale et produits/101'
   );
 
+  const fermeePubliee = await appel(
+    'POST',
+    `/admin/flash-campaigns/${campaignId}/publish`,
+    { token: adminToken }
+  );
+  const apresRefusFermee = await db.collection('flash_sale_campaigns').doc(campaignId).get();
+  noter(
+    'campagne fermee non publiable',
+    fermeePubliee.status === 409
+      && fermeePubliee.json?.error === 'CAMPAGNE_FERMEE_NON_PUBLIABLE'
+      && JSON.stringify(apresRefusFermee.data()) === empreinte,
+    `statut ${fermeePubliee.status} ${fermeePubliee.json?.error || ''}`
+  );
+
+  const residuelles = await db.collection('flash_sale_campaigns').where('status', '==', 'active').get();
+  for (const docSnap of residuelles.docs) {
+    await docSnap.ref.update({ status: 'closed', published: false });
+  }
+
+  const premierBrouillon = await appel('POST', '/admin/flash-campaigns', {
+    token: adminToken,
+    body: campagneValide,
+  });
+  const secondBrouillon = await appel('POST', '/admin/flash-campaigns', {
+    token: adminToken,
+    body: campagneValide,
+  });
+  const idCourseA = premierBrouillon.json?.campagne?.campaignId;
+  const idCourseB = secondBrouillon.json?.campagne?.campaignId;
+  const avantCourse = Date.now();
+  const course = await Promise.all([
+    appel('POST', `/admin/flash-campaigns/${idCourseA}/publish`, { token: adminToken }),
+    appel('POST', `/admin/flash-campaigns/${idCourseB}/publish`, { token: adminToken }),
+  ]);
+  const apresCourse = Date.now();
+  const reussites = course.filter((item) => item.status === 200);
+  const echecs = course.filter((item) => item.status === 409);
+  const gagante = reussites[0]?.json?.campagne;
+  const finAttendue = 24 * 60 * 60 * 1000;
+  const projectionCourse = await db.collection('flash_sales').doc('active_sale').get();
+  const stockApresCourse = await db.collection('produits').doc('101').get();
+  noter(
+    'une seule publication simultanee',
+    premierBrouillon.status === 201
+      && secondBrouillon.status === 201
+      && reussites.length === 1
+      && echecs.length === 1
+      && echecs[0].json?.error === 'CAMPAGNE_ACTIVE_EXISTANTE'
+      && gagante?.status === 'active'
+      && gagante?.published === true
+      && gagante?.publishedBy === 'admin-flash-http'
+      && Number.isFinite(gagante?.endTimestamp)
+      && gagante.endTimestamp >= avantCourse + finAttendue - 5000
+      && gagante.endTimestamp <= apresCourse + finAttendue + 5000
+      && projectionCourse.data()?.campaignId === gagante.campaignId
+      && projectionCourse.data()?.endTimestamp === gagante.endTimestamp
+      && JSON.stringify(projectionCourse.data()?.produitsDetail) === JSON.stringify(gagante.produitsDetail)
+      && memeDocument(stockApresCourse.data(), leurreProduit),
+    `statuts ${course.map((item) => item.status).join(',')}`
+  );
+
+  const republication = await appel(
+    'POST',
+    `/admin/flash-campaigns/${gagante.campaignId}/publish`,
+    { token: adminToken }
+  );
+  const apresRepublication = await db.collection('flash_sale_campaigns').doc(gagante.campaignId).get();
+  noter(
+    'republication refusee',
+    republication.status === 409
+      && republication.json?.error === 'CAMPAGNE_DEJA_PUBLIEE'
+      && apresRepublication.data()?.endTimestamp === gagante.endTimestamp,
+    `statut ${republication.status}`
+  );
+
+  const troisieme = await appel('POST', '/admin/flash-campaigns', {
+    token: adminToken,
+    body: campagneValide,
+  });
+  const idTroisieme = troisieme.json?.campagne?.campaignId;
+  const secondeActive = await appel(
+    'POST',
+    `/admin/flash-campaigns/${idTroisieme}/publish`,
+    { token: adminToken }
+  );
+  const brouillonRestant = await db.collection('flash_sale_campaigns').doc(idTroisieme).get();
+  noter(
+    'deuxieme campagne active refusee',
+    troisieme.status === 201
+      && secondeActive.status === 409
+      && secondeActive.json?.error === 'CAMPAGNE_ACTIVE_EXISTANTE'
+      && brouillonRestant.data()?.status === 'draft',
+    `statut ${secondeActive.status}`
+  );
+
+  const projectionAvantSuppression = JSON.stringify(projectionCourse.data());
+  const suppression = await appel('DELETE', '/admin/flash-sale', { token: adminToken });
+  const projectionApresSuppression = await db.collection('flash_sales').doc('active_sale').get();
+  const stockFinal = await db.collection('produits').doc('101').get();
+  noter(
+    'suppression refusee pendant une campagne payable',
+    suppression.status === 409
+      && suppression.json?.error === 'PROJECTION_PROTEGEE'
+      && JSON.stringify(projectionApresSuppression.data()) === projectionAvantSuppression
+      && memeDocument(stockFinal.data(), leurreProduit),
+    `statut ${suppression.status}`
+  );
+
+  const idCourseSuppression = (await appel('POST', '/admin/flash-campaigns', {
+    token: adminToken,
+    body: campagneValide,
+  })).json?.campagne?.campaignId;
+  const courseSuppression = await Promise.allSettled([
+    appel('POST', `/admin/flash-campaigns/${idCourseSuppression}/publish`, { token: adminToken }),
+    appel('DELETE', '/admin/flash-sale', { token: adminToken }),
+  ]);
+  const publicationCourse = courseSuppression[0].status === 'fulfilled'
+    ? courseSuppression[0].value
+    : { status: 0, json: null };
+  const apresCourseSuppression = await db.collection('flash_sales').doc('active_sale').get();
+  const gaganteToujoursLa = await db.collection('flash_sale_campaigns').doc(gagante.campaignId).get();
+  const toujoursPayable = gaganteToujoursLa.data()?.status === 'active'
+    && gaganteToujoursLa.data()?.published === true
+    && Number(gaganteToujoursLa.data()?.endTimestamp) > Date.now();
+  noter(
+    'suppression concurrente ne retire pas la campagne payable',
+    toujoursPayable
+      && apresCourseSuppression.exists
+      && apresCourseSuppression.data()?.campaignId === gagante.campaignId
+      && publicationCourse.status === 409
+      && publicationCourse.json?.error === 'CAMPAGNE_ACTIVE_EXISTANTE',
+    `publication ${publicationCourse.status}`
+  );
+
+  const gaganteRef = db.collection('flash_sale_campaigns').doc(gagante.campaignId);
+  const gaganteAvantExpiration = (await gaganteRef.get()).data();
+  const produitsExpires = gaganteAvantExpiration.produitsDetail.map((ligne, index) => (
+    index === 0
+      ? { ...ligne, quantiteReservee: 3, quantiteConsommee: 2 }
+      : ligne
+  ));
+  const finPassee = Date.now() - 60_000;
+  await gaganteRef.update({
+    endTimestamp: finPassee,
+    produitsDetail: produitsExpires,
+  });
+  await db.collection('flash_sale_campaigns').doc('active-illisible').set({
+    campaignId: 'active-illisible',
+    status: 'active',
+    published: true,
+    endTimestamp: null,
+    produitsDetail: [{
+      productId: '101',
+      contenance: '50ml',
+      quotaInitial: 4,
+      quantiteReservee: 1,
+      quantiteConsommee: 1,
+    }],
+  });
+  const brouillonSuivant = await appel('POST', '/admin/flash-campaigns', {
+    token: adminToken,
+    body: campagneValide,
+  });
+  const idSuivant = brouillonSuivant.json?.campagne?.campaignId;
+  const publicationBloquee = await appel(
+    'POST',
+    `/admin/flash-campaigns/${idSuivant}/publish`,
+    { token: adminToken }
+  );
+  const gaganteBloquee = (await gaganteRef.get()).data();
+  const illisibleBloquee = (await db.collection('flash_sale_campaigns').doc('active-illisible').get()).data();
+  const projectionBloquee = await db.collection('flash_sales').doc('active_sale').get();
+  noter(
+    'date illisible non fermee automatiquement',
+    brouillonSuivant.status === 201
+      && publicationBloquee.status === 409
+      && publicationBloquee.json?.error === 'EXPIRATION_INDETERMINEE'
+      && gaganteBloquee.status === 'active'
+      && gaganteBloquee.published === true
+      && gaganteBloquee.endTimestamp === finPassee
+      && JSON.stringify(gaganteBloquee.produitsDetail) === JSON.stringify(produitsExpires)
+      && illisibleBloquee.status === 'active'
+      && illisibleBloquee.published === true
+      && projectionBloquee.data()?.campaignId === gagante.campaignId,
+    `statut ${publicationBloquee.status} ${publicationBloquee.json?.error || ''}`
+  );
+
+  await db.collection('flash_sale_campaigns').doc('active-illisible').update({
+    status: 'closed',
+    published: false,
+  });
+  const publicationExpiree = await appel(
+    'POST',
+    `/admin/flash-campaigns/${idSuivant}/publish`,
+    { token: adminToken }
+  );
+  const gaganteFermee = (await gaganteRef.get()).data();
+  const projectionSuivante = await db.collection('flash_sales').doc('active_sale').get();
+  const stockApresRemplacement = await db.collection('produits').doc('101').get();
+  noter(
+    'campagne expiree fermee et nouvelle publiee',
+    publicationExpiree.status === 200
+      && publicationExpiree.json?.campagne?.status === 'active'
+      && publicationExpiree.json?.campagne?.campaignId === idSuivant
+      && Number(publicationExpiree.json?.campagne?.endTimestamp) > Date.now()
+      && gaganteFermee.status === 'closed'
+      && gaganteFermee.published === false
+      && gaganteFermee.closedBy === 'admin-flash-http'
+      && JSON.stringify(gaganteFermee.produitsDetail) === JSON.stringify(produitsExpires)
+      && projectionSuivante.data()?.campaignId === idSuivant
+      && memeDocument(stockApresRemplacement.data(), leurreProduit),
+    `statut ${publicationExpiree.status}`
+  );
+
   console.log(`\n${resultats.length} tests HTTP reussis.`);
 } catch (error) {
   if (!resultats.some((item) => item.nom === error.message && !item.ok)) {
@@ -419,13 +637,21 @@ try {
     try {
       const vente = await db.collection('flash_sales').doc('active_sale').get();
       const produit = await db.collection('produits').doc('101').get();
-      const intacts = vente.exists
-        && produit.exists
-        && memeDocument(vente.data(), leurreVente)
-        && memeDocument(produit.data(), leurreProduit);
+      const actives = await db.collection('flash_sale_campaigns').where('status', '==', 'active').get();
+      const payables = actives.docs.filter((docSnap) => {
+        const data = docSnap.data() || {};
+        return data.published === true && Number(data.endTimestamp) > Date.now();
+      });
+      const stockIntact = produit.exists && memeDocument(produit.data(), leurreProduit);
+      const projectionCoherente = payables.length === 0
+        ? vente.exists && memeDocument(vente.data(), leurreVente)
+        : payables.length === 1
+          && vente.exists
+          && vente.data()?.campaignId === payables[0].id;
+      const intacts = stockIntact && projectionCoherente;
       console.log(intacts
-        ? 'FIN : leurres toujours intacts.'
-        : 'FIN : ANOMALIE, un leurre a change.');
+        ? 'FIN : stock intact et projection coherente.'
+        : 'FIN : ANOMALIE, stock ou projection incoherent.');
       if (!intacts) {
         process.exitCode = 1;
       }

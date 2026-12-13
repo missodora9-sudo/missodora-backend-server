@@ -1,5 +1,5 @@
-// Campagnes de vente flash en brouillon.
-// Cette étape ne publie aucune campagne et ne lit aucun stock physique.
+// Campagnes de vente flash.
+// La publication écrit la campagne et sa projection, jamais le stock physique.
 
 const crypto = require('crypto');
 const { produitsParMarque } = require('./data/produitsData');
@@ -10,6 +10,7 @@ const PRODUIT_PAR_ID = new Map(PRODUITS.map((produit) => [String(produit.id), pr
 
 const STATUT_BROUILLON = 'draft';
 const STATUT_FERMEE = 'closed';
+const STATUT_ACTIVE = 'active';
 
 function erreur(status, code, message) {
   const error = new Error(message);
@@ -172,9 +173,8 @@ function reponsePublicationFlashDesactivee() {
 }
 
 // Prépare l'objet de projection, sans l'écrire.
-// Seule une campagne active pourrait être projetée. Cette étape n'en crée aucune.
 function construireProjectionActiveSale(campagne) {
-  if (!campagne || campagne.status !== 'active' || campagne.published !== true) {
+  if (!campagne || campagne.status !== STATUT_ACTIVE || campagne.published !== true) {
     throw erreur(
       409,
       'PROJECTION_REFUSEE',
@@ -288,6 +288,200 @@ async function archiverCampagne({ db, adminUid, campaignId }) {
       campagne: { ...campagne, ...maj },
       dejaFermee: false,
     };
+  });
+}
+
+function instantChoisi(maintenantMs) {
+  if (maintenantMs === undefined) {
+    return Date.now();
+  }
+  if (!Number.isSafeInteger(maintenantMs) || maintenantMs < 0) {
+    throw erreur(400, 'DUREE_INVALIDE', 'Horodatage de publication illisible.');
+  }
+  return maintenantMs;
+}
+
+function campagneEstPayable(campagne, maintenantMs) {
+  if (!campagne || typeof campagne !== 'object') {
+    return false;
+  }
+  if (campagne.status !== STATUT_ACTIVE || campagne.published !== true) {
+    return false;
+  }
+  const fin = Number(campagne.endTimestamp);
+  if (!Number.isFinite(fin) || fin <= maintenantMs) {
+    return false;
+  }
+  return Array.isArray(campagne.produitsDetail) && campagne.produitsDetail.length > 0;
+}
+
+async function publierCampagneBrouillon({
+  db,
+  adminUid,
+  campaignId,
+  maintenantMs,
+}) {
+  const publishedBy = exigerAdminUid(adminUid);
+  const id = typeof campaignId === 'string' ? campaignId.trim() : '';
+
+  if (!id) {
+    throw erreur(400, 'CAMPAGNE_ID_REQUIS', 'Identifiant de campagne obligatoire.');
+  }
+
+  const campagnes = db.collection('flash_sale_campaigns');
+  const ref = campagnes.doc(id);
+  const requeteActives = campagnes.where('status', '==', STATUT_ACTIVE);
+  const projectionRef = db.collection('flash_sales').doc('active_sale');
+
+  return db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(ref);
+    const activesSnap = await transaction.get(requeteActives);
+    const projectionSnap = await transaction.get(projectionRef);
+    const instant = instantChoisi(maintenantMs);
+
+    if (!snap.exists) {
+      throw erreur(404, 'CAMPAGNE_INTROUVABLE', 'Campagne introuvable.');
+    }
+
+    const campagne = snap.data();
+
+    if (campagne.status === STATUT_FERMEE) {
+      throw erreur(
+        409,
+        'CAMPAGNE_FERMEE_NON_PUBLIABLE',
+        'Une campagne fermée ne peut pas être publiée.'
+      );
+    }
+
+    if (campagne.status === STATUT_ACTIVE || campagne.published === true) {
+      throw erreur(
+        409,
+        'CAMPAGNE_DEJA_PUBLIEE',
+        'Cette campagne est déjà publiée.'
+      );
+    }
+
+    if (campagne.status !== STATUT_BROUILLON) {
+      throw erreur(
+        409,
+        'CAMPAGNE_NON_PUBLIABLE',
+        'Seule une campagne en brouillon peut être publiée.'
+      );
+    }
+
+    const idsExpires = [];
+    for (const docSnap of activesSnap.docs) {
+      if (docSnap.id === id) {
+        continue;
+      }
+      const autre = docSnap.data() || {};
+      if (autre.status !== STATUT_ACTIVE || autre.published !== true) {
+        continue;
+      }
+      const fin = autre.endTimestamp;
+      if (typeof fin !== 'number' || !Number.isFinite(fin)) {
+        throw erreur(
+          409,
+          'EXPIRATION_INDETERMINEE',
+          'Une campagne active a une date de fin illisible. Elle ne peut pas être fermée automatiquement.'
+        );
+      }
+      if (fin <= instant) {
+        idsExpires.push(docSnap.id);
+        continue;
+      }
+      if (campagneEstPayable(autre, instant)) {
+        throw erreur(
+          409,
+          'CAMPAGNE_ACTIVE_EXISTANTE',
+          'Une campagne flash est déjà active.'
+        );
+      }
+      throw erreur(
+        409,
+        'CAMPAGNE_ACTIVE_INCOHERENTE',
+        'Une campagne active publiée n\'est ni expirée ni payable. La publication est refusée.'
+      );
+    }
+
+    const duree = validerDureeHeures(campagne.dureeHeures);
+    const endTimestamp = instant + duree * 60 * 60 * 1000;
+    if (!Number.isSafeInteger(endTimestamp)) {
+      throw erreur(400, 'DUREE_INVALIDE', 'La date de fin de la campagne est illisible.');
+    }
+
+    if (!Array.isArray(campagne.produitsDetail) || campagne.produitsDetail.length === 0) {
+      throw erreur(
+        409,
+        'CAMPAGNE_NON_PUBLIABLE',
+        'Seule une campagne en brouillon peut être publiée.'
+      );
+    }
+
+    const maj = {
+      status: STATUT_ACTIVE,
+      published: true,
+      endTimestamp,
+      publishedAt: new Date(instant),
+      publishedBy,
+      updatedAt: new Date(instant),
+    };
+    const projetee = {
+      ...campagne,
+      ...maj,
+      campaignId: campagne.campaignId || id,
+    };
+    const projection = construireProjectionActiveSale(projetee);
+
+    if (!projectionSnap || typeof projectionSnap.exists !== 'boolean') {
+      throw erreur(500, 'PROJECTION_ILLISIBLE', 'Projection flash illisible.');
+    }
+
+    const fermeture = {
+      status: STATUT_FERMEE,
+      published: false,
+      closedAt: new Date(instant),
+      closedBy: publishedBy,
+      updatedAt: new Date(instant),
+    };
+    for (const idExpire of idsExpires) {
+      transaction.update(campagnes.doc(idExpire), fermeture);
+    }
+    transaction.update(ref, maj);
+    transaction.set(projectionRef, projection);
+
+    return { campagne: projetee, projection };
+  });
+}
+
+async function retirerProjectionFlash({ db, adminUid, maintenantMs }) {
+  exigerAdminUid(adminUid);
+  const projectionRef = db.collection('flash_sales').doc('active_sale');
+  const requeteActives = db.collection('flash_sale_campaigns').where('status', '==', STATUT_ACTIVE);
+
+  return db.runTransaction(async (transaction) => {
+    const activesSnap = await transaction.get(requeteActives);
+    const projectionSnap = await transaction.get(projectionRef);
+    const instant = instantChoisi(maintenantMs);
+
+    const payable = activesSnap.docs.some((docSnap) => (
+      campagneEstPayable(docSnap.data(), instant)
+    ));
+
+    if (payable) {
+      throw erreur(
+        409,
+        'PROJECTION_PROTEGEE',
+        'Une campagne flash payable est encore en cours. Sa projection ne peut pas être supprimée.'
+      );
+    }
+
+    if (!projectionSnap.exists) {
+      return { supprimee: false };
+    }
+
+    transaction.delete(projectionRef);
+    return { supprimee: true };
   });
 }
 
@@ -699,6 +893,8 @@ module.exports = {
   construireProjectionActiveSale,
   creerCampagneBrouillon,
   archiverCampagne,
+  publierCampagneBrouillon,
+  retirerProjectionFlash,
   listerCampagnes,
   lireCampagne,
   articleRevendiqueFlash,

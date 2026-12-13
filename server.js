@@ -4488,6 +4488,8 @@ app.get('/admin/flash-sale', requireAdmin, async (req, res) => {
 const {
   creerCampagneBrouillon,
   archiverCampagne,
+  publierCampagneBrouillon,
+  retirerProjectionFlash,
   listerCampagnes,
   lireCampagne,
   reponsePublicationFlashDesactivee,
@@ -4573,6 +4575,30 @@ app.get('/admin/flash-campaigns/:campaignId', requireAdmin, async (req, res) => 
   }
 });
 
+app.post('/admin/flash-campaigns/:campaignId/publish', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const resultat = await publierCampagneBrouillon({
+      db,
+      adminUid: req.adminUid,
+      campaignId: req.params.campaignId,
+    });
+
+    return res.json({
+      success: true,
+      published: true,
+      status: 'active',
+      campagne: resultat.campagne,
+      projection: resultat.projection,
+    });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
 app.post('/admin/flash-campaigns/:campaignId/close', requireAdmin, async (req, res) => {
   try {
     if (!db) {
@@ -4602,12 +4628,13 @@ app.delete('/admin/flash-sale', requireAdmin, async (req, res) => {
       return res.status(503).json({ error: 'Firestore indisponible' });
     }
 
-    await db.collection('flash_sales').doc('active_sale').delete();
-    console.log('[ADMIN] Vente flash arrêtée');
+    await retirerProjectionFlash({
+      db,
+      adminUid: req.adminUid,
+    });
     return res.json({ success: true });
   } catch (error) {
-    console.error('[ADMIN] Erreur arrêt vente flash:', error);
-    return res.status(500).json({ error: 'Impossible d\'arrêter la vente flash' });
+    return envoyerResultatCampagne(res, error);
   }
 });
 
