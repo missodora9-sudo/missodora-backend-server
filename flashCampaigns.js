@@ -780,6 +780,17 @@ function reservationCompatibleAvecPaiement(reservation, attendu) {
   return empreinteLignes(reservation.lignes) === empreinteLignes(attendu.lignes);
 }
 
+function identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId) {
+  const identifiant = String(reservation?.campaignId || '');
+  return Boolean(
+    identifiant
+    && identifiant === String(campaignIdAttendu || '')
+    && identifiant === String(documentCampaignId || '')
+    && campagne
+    && identifiant === String(campagne.campaignId || '')
+  );
+}
+
 function deciderConsommationFlash({
   reservation,
   campagne,
@@ -789,6 +800,9 @@ function deciderConsommationFlash({
   paymentIntentId,
   montantRecu,
   currency,
+  identiteVerifiee,
+  campaignIdAttendu,
+  documentCampaignId,
 }) {
   if (!reservation) {
     return { action: 'refuser', reason: 'Réservation flash absente' };
@@ -800,6 +814,9 @@ function deciderConsommationFlash({
     || reservation.montantCents !== montantRecu
   ) {
     return { action: 'refuser', reason: 'Réservation flash non correspondante' };
+  }
+  if (identiteVerifiee !== true || !paymentIntentId) {
+    return { action: 'refuser', reason: 'Identité du PaymentIntent non vérifiée' };
   }
   if (
     reservation.paymentIntentId
@@ -816,8 +833,8 @@ function deciderConsommationFlash({
   if (reservation.status !== RESERVATION_RESERVEE) {
     return { action: 'refuser', reason: 'Réservation flash dans un état terminal' };
   }
-  if (!campagne || String(campagne.campaignId || '') !== String(reservation.campaignId || '')) {
-    return { action: 'refuser', reason: 'Campagne de la réservation introuvable' };
+  if (!identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId)) {
+    return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
   }
   try {
     return {
@@ -838,6 +855,10 @@ function deciderLiberationFlash({
   paymentIntentId,
   montantIntent,
   currency,
+  identiteVerifiee,
+  campaignIdAttendu,
+  documentCampaignId,
+  absencePaymentIntentProuvee,
 }) {
   if (!reservation) {
     return { action: 'refuser', reason: 'Réservation flash absente' };
@@ -849,6 +870,12 @@ function deciderLiberationFlash({
     || reservation.montantCents !== montantIntent
   ) {
     return { action: 'refuser', reason: 'Réservation flash non correspondante' };
+  }
+  const absenceProuvee = absencePaymentIntentProuvee === true
+    && !reservation.paymentIntentId
+    && !paymentIntentId;
+  if (!absenceProuvee && (identiteVerifiee !== true || !paymentIntentId)) {
+    return { action: 'refuser', reason: 'Identité du PaymentIntent non vérifiée' };
   }
   if (
     reservation.paymentIntentId
@@ -868,8 +895,8 @@ function deciderLiberationFlash({
   if (reservation.status !== RESERVATION_RESERVEE) {
     return { action: 'refuser', reason: 'Réservation flash dans un état terminal' };
   }
-  if (!campagne || String(campagne.campaignId || '') !== String(reservation.campaignId || '')) {
-    return { action: 'refuser', reason: 'Campagne de la réservation introuvable' };
+  if (!identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId)) {
+    return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
   }
   try {
     return {

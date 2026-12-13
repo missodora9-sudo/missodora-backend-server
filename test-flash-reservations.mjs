@@ -230,7 +230,14 @@ async function payer(token, commandeId, scenario, codePromo) {
   return { status: response.status, json };
 }
 
-async function envoyerWebhook(type, paymentIntent, eventId) {
+async function envoyerWebhook(type, paymentIntent, eventId, scenario) {
+  const scenarioEffectif = scenario || (
+    type === 'payment_intent.succeeded'
+      ? 'lecture-succeeded'
+      : type === 'payment_intent.canceled'
+        ? 'lecture-annulee'
+        : ''
+  );
   const evenement = {
     id: eventId,
     object: 'event',
@@ -242,12 +249,14 @@ async function envoyerWebhook(type, paymentIntent, eventId) {
     payload,
     secret: secretWebhook,
   });
+  const headers = {
+    'Content-Type': 'application/json',
+    'stripe-signature': signature,
+  };
+  if (scenarioEffectif) headers['x-missodora-stripe-scenario'] = scenarioEffectif;
   const response = await fetch(`http://127.0.0.1:${port}/webhook/stripe`, {
     method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'stripe-signature': signature,
-    },
+    headers,
     body: payload,
   });
   return { status: response.status, texte: await response.text() };
@@ -1393,6 +1402,225 @@ try {
       && compteur(quotaPromoEtrangere, '101', '30ml').quantiteReservee === 1
       && compteur(quotaPromoEtrangere, '101', '30ml').quantiteConsommee === 0,
     promoEtrangere ? `essai ${promoEtrangere.essai}` : 'injection impossible'
+  );
+
+  await ecrireCampagne('campagne-retrieve', [{ ...ligneRoyale, quotaInitial: 6 }]);
+  const commandeRetrieve = await ecrireCommande(uid, [
+    articleFlash('campagne-retrieve', ligneRoyale, 1),
+  ]);
+  await payer(token, commandeRetrieve);
+  const tentativeRetrieve = (await db.collection('commandes').doc(commandeRetrieve).get())
+    .data().paymentCreationAttempt;
+  const intentRetrieve = intentDe(tentativeRetrieve, { uid, commandeId: commandeRetrieve });
+  const lectureIndisponible = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentRetrieve,
+    'evt_lecture_indisponible',
+    'lecture-indisponible'
+  );
+  const lectureTimeout = await envoyerWebhook(
+    'payment_intent.canceled',
+    intentDe(tentativeRetrieve, { uid, commandeId: commandeRetrieve, recu: 0 }),
+    'evt_lecture_timeout',
+    'lecture-timeout'
+  );
+  const evenementIndisponible = await db.collection('stripe_webhook_events').doc('evt_lecture_indisponible').get();
+  const evenementTimeout = await db.collection('stripe_webhook_events').doc('evt_lecture_timeout').get();
+  const reservationApresLecture = await reservationDe(tentativeRetrieve.attemptId);
+  const compteurApresLecture = compteur(await campagneDe('campagne-retrieve'), '101', '30ml');
+  noter(
+    'retrieve en erreur réseau ou timeout',
+    lectureIndisponible.status === 503
+      && lectureTimeout.status === 503
+      && !evenementIndisponible.exists
+      && !evenementTimeout.exists
+      && reservationApresLecture.status === 'reserved'
+      && compteurApresLecture.quantiteReservee === 1
+      && compteurApresLecture.quantiteConsommee === 0,
+    `${lectureIndisponible.status}/${lectureTimeout.status}`
+  );
+
+  const intentAbsent = {
+    ...intentRetrieve,
+    id: 'pi_introuvable_retrieve',
+  };
+  const lectureAbsente = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentAbsent,
+    'evt_lecture_absente',
+    'lecture-succeeded'
+  );
+  const evenementAbsent = await db.collection('stripe_webhook_events').doc('evt_lecture_absente').get();
+  const reservationApresAbsent = await reservationDe(tentativeRetrieve.attemptId);
+  const tentativeApresAbsent = (await db.collection('commandes').doc(commandeRetrieve).get())
+    .data().paymentCreationAttempt;
+  const compteurApresAbsent = compteur(await campagneDe('campagne-retrieve'), '101', '30ml');
+  noter(
+    'retrieve introuvable',
+    lectureAbsente.status === 200
+      && evenementAbsent.exists
+      && evenementAbsent.data().status === 'rejected'
+      && reservationApresAbsent.status === 'reserved'
+      && reservationApresAbsent.paymentIntentId === tentativeRetrieve.paymentIntentId
+      && tentativeApresAbsent.paymentIntentId === tentativeRetrieve.paymentIntentId
+      && compteurApresAbsent.quantiteReservee === 1
+      && compteurApresAbsent.quantiteConsommee === 0,
+    lectureAbsente.texte
+  );
+
+  const lectureIncompatible = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentRetrieve,
+    'evt_statut_incompatible',
+    'lecture-processing'
+  );
+  const evenementIncompatible = await db.collection('stripe_webhook_events').doc('evt_statut_incompatible').get();
+  const reservationIncompatible = await reservationDe(tentativeRetrieve.attemptId);
+  const tentativeIncompatible = (await db.collection('commandes').doc(commandeRetrieve).get())
+    .data().paymentCreationAttempt;
+  const compteurIncompatible = compteur(await campagneDe('campagne-retrieve'), '101', '30ml');
+  noter(
+    'statut Stripe incompatible',
+    lectureIncompatible.status === 200
+      && evenementIncompatible.data()?.status === 'rejected'
+      && reservationIncompatible.status === 'reserved'
+      && reservationIncompatible.paymentIntentId === tentativeRetrieve.paymentIntentId
+      && tentativeIncompatible.paymentIntentId === tentativeRetrieve.paymentIntentId
+      && compteurIncompatible.quantiteReservee === 1
+      && compteurIncompatible.quantiteConsommee === 0,
+    lectureIncompatible.texte
+  );
+
+  const lectureCoherente = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentRetrieve,
+    'evt_retrieve_coherent'
+  );
+  const reservationCoherente = await reservationDe(tentativeRetrieve.attemptId);
+  const tentativeCoherente = (await db.collection('commandes').doc(commandeRetrieve).get())
+    .data().paymentCreationAttempt;
+  const compteurCoherent = compteur(await campagneDe('campagne-retrieve'), '101', '30ml');
+  noter(
+    'retrieve cohérent associe les deux documents',
+    lectureCoherente.status === 200
+      && reservationCoherente.status === 'consumed'
+      && reservationCoherente.paymentIntentId === intentRetrieve.id
+      && tentativeCoherente.paymentIntentId === intentRetrieve.id
+      && reservationCoherente.paymentIntentId === tentativeCoherente.paymentIntentId
+      && compteurCoherent.quantiteReservee === 0
+      && compteurCoherent.quantiteConsommee === 1,
+    lectureCoherente.texte
+  );
+
+  await ecrireCampagne('campagne-course-webhook', [{ ...ligneRoyale, quotaInitial: 2 }]);
+  const commandeCourseWebhook = await ecrireCommande(uid, [
+    articleFlash('campagne-course-webhook', ligneRoyale, 1),
+  ]);
+  await payer(token, commandeCourseWebhook);
+  const tentativeCourseWebhook = (await db.collection('commandes').doc(commandeCourseWebhook).get())
+    .data().paymentCreationAttempt;
+  const [courseA, courseB] = await Promise.all([
+    envoyerWebhook(
+      'payment_intent.succeeded',
+      intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
+      'evt_course_webhook'
+    ),
+    envoyerWebhook(
+      'payment_intent.succeeded',
+      intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
+      'evt_course_webhook'
+    ),
+  ]);
+  const compteurCourseWebhook = compteur(await campagneDe('campagne-course-webhook'), '101', '30ml');
+  noter(
+    'deux webhooks simultanés du même événement',
+    courseA.status === 200
+      && courseB.status === 200
+      && compteurCourseWebhook.quantiteReservee === 0
+      && compteurCourseWebhook.quantiteConsommee === 1,
+    `${courseA.status}/${courseB.status} consommee ${compteurCourseWebhook.quantiteConsommee}`
+  );
+
+  const conflitPresent = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
+    'evt_course_webhook',
+    'conflit-already-exists'
+  );
+  const conflitAbsent = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
+    'evt_conflit_absent',
+    'conflit-already-exists'
+  );
+  const evenementConflitAbsent = await db.collection('stripe_webhook_events').doc('evt_conflit_absent').get();
+  const precondition = await envoyerWebhook(
+    'payment_intent.canceled',
+    intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook, recu: 0 }),
+    'evt_precondition_absente',
+    'conflit-precondition'
+  );
+  const compteurConflit = compteur(await campagneDe('campagne-course-webhook'), '101', '30ml');
+  noter(
+    'conflit ALREADY_EXISTS ou FAILED_PRECONDITION',
+    conflitPresent.status === 200
+      && conflitAbsent.status === 503
+      && !evenementConflitAbsent.exists
+      && precondition.status === 503
+      && compteurConflit.quantiteReservee === 0
+      && compteurConflit.quantiteConsommee === 1,
+    `${conflitPresent.status}/${conflitAbsent.status}/${precondition.status}`
+  );
+
+  await ecrireCampagne('campagne-campagne-fausse', [{ ...ligneRoyale, quotaInitial: 2 }]);
+  const commandeCampagne = await ecrireCommande(uid, [
+    articleFlash('campagne-campagne-fausse', ligneRoyale, 1),
+  ]);
+  await payer(token, commandeCampagne);
+  const tentativeCampagne = (await db.collection('commandes').doc(commandeCampagne).get())
+    .data().paymentCreationAttempt;
+  await db.collection('commandes').doc(commandeCampagne).update({
+    'paymentCreationAttempt.flashCampaignId': 'autre-campagne',
+  });
+  const campagneDiscordante = await envoyerWebhook(
+    'payment_intent.succeeded',
+    intentDe(tentativeCampagne, { uid, commandeId: commandeCampagne }),
+    'evt_campagne_discordante'
+  );
+  const evenementCampagne = await db.collection('stripe_webhook_events').doc('evt_campagne_discordante').get();
+  const compteurCampagne = compteur(await campagneDe('campagne-campagne-fausse'), '101', '30ml');
+  noter(
+    'identifiants de campagne incohérents',
+    campagneDiscordante.status === 200
+      && evenementCampagne.data()?.status === 'rejected'
+      && (await reservationDe(tentativeCampagne.attemptId)).status === 'reserved'
+      && compteurCampagne.quantiteReservee === 1
+      && compteurCampagne.quantiteConsommee === 0,
+    campagneDiscordante.texte
+  );
+
+  await ecrireCampagne('campagne-incertaine-ancienne', [{ ...ligneRoyale, quotaInitial: 2 }]);
+  const commandeAncienne = await ecrireCommande(uid, [
+    articleFlash('campagne-incertaine-ancienne', ligneRoyale, 1),
+  ], '-ancienne');
+  await payer(token, commandeAncienne, 'reponse_perdue');
+  const refAncienne = db.collection('commandes').doc(commandeAncienne);
+  const tentativeAncienne = (await refAncienne.get()).data().paymentCreationAttempt;
+  await refAncienne.update({
+    'paymentCreationAttempt.createdAt': new Date(Date.now() - 23 * 60 * 60 * 1000),
+  });
+  const repriseAncienne = await payer(token, commandeAncienne);
+  const reservationAncienne = await reservationDe(tentativeAncienne.attemptId);
+  const compteurAncien = compteur(await campagneDe('campagne-incertaine-ancienne'), '101', '30ml');
+  noter(
+    'tentative uncertain ancienne sans nouvel objet',
+    repriseAncienne.status === 409
+      && repriseAncienne.json?.error === 'TENTATIVE_PAIEMENT_A_VERIFIER'
+      && reservationAncienne.status === 'reserved'
+      && !reservationAncienne.paymentIntentId
+      && compteurAncien.quantiteReservee === 1
+      && compteurAncien.quantiteConsommee === 0,
+    repriseAncienne.json?.error
   );
 
   const vente = await db.collection('flash_sales').doc('active_sale').get();

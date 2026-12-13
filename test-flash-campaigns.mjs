@@ -1000,6 +1000,9 @@ test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvell
     paymentIntentId: reservation.paymentIntentId,
     montantRecu: 9000,
     currency: 'eur',
+    identiteVerifiee: true,
+    campaignIdAttendu: 'expiree',
+    documentCampaignId: 'expiree',
   });
   const liberation = deciderLiberationFlash({
     reservation,
@@ -1010,6 +1013,9 @@ test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvell
     paymentIntentId: reservation.paymentIntentId,
     montantIntent: 9000,
     currency: 'eur',
+    identiteVerifiee: true,
+    campaignIdAttendu: 'expiree',
+    documentCampaignId: 'expiree',
   });
 
   assert.equal(consommation.action, 'consommer');
@@ -1018,6 +1024,103 @@ test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvell
   assert.equal(liberation.action, 'liberer');
   assert.equal(liberation.produitsDetail[0].quantiteReservee, 1);
   assert.deepEqual(base.lireChemin('flash_sale_campaigns/expiree').produitsDetail, produits);
+});
+
+test('les décideurs flash exigent une identité vérifiée et la même campagne', () => {
+  const campagne = {
+    campaignId: 'campagne-1',
+    produitsDetail: [ligneQuota(1, 0)],
+  };
+  const reservation = {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'tentative-1',
+    currency: 'eur',
+    status: 'reserved',
+    montantCents: 9000,
+    campaignId: 'campagne-1',
+    paymentIntentId: 'pi_1',
+    lignes: [{ productId: '101', contenance: '50ml', quantite: 1 }],
+  };
+  const commun = {
+    reservation,
+    campagne,
+    uid: reservation.uid,
+    commandeId: reservation.commandeId,
+    attemptId: reservation.attemptId,
+    paymentIntentId: reservation.paymentIntentId,
+    currency: 'eur',
+  };
+  assert.equal(
+    deciderConsommationFlash({ ...commun, montantRecu: 9000 }).action,
+    'refuser'
+  );
+  assert.equal(
+    deciderLiberationFlash({ ...commun, montantIntent: 9000 }).action,
+    'refuser'
+  );
+  const verifie = {
+    identiteVerifiee: true,
+    campaignIdAttendu: 'campagne-1',
+    documentCampaignId: 'campagne-1',
+  };
+  assert.equal(
+    deciderConsommationFlash({ ...commun, ...verifie, paymentIntentId: '', montantRecu: 9000 }).action,
+    'refuser'
+  );
+  assert.equal(
+    deciderConsommationFlash({
+      ...commun,
+      ...verifie,
+      campaignIdAttendu: 'autre-campagne',
+      montantRecu: 9000,
+    }).action,
+    'refuser'
+  );
+  assert.equal(
+    deciderLiberationFlash({
+      ...commun,
+      ...verifie,
+      documentCampaignId: 'document-autre',
+      montantIntent: 9000,
+    }).action,
+    'refuser'
+  );
+  const consommation = deciderConsommationFlash({ ...commun, ...verifie, montantRecu: 9000 });
+  const liberation = deciderLiberationFlash({ ...commun, ...verifie, montantIntent: 9000 });
+  assert.equal(consommation.action, 'consommer');
+  assert.equal(consommation.produitsDetail[0].quantiteReservee, 0);
+  assert.equal(consommation.produitsDetail[0].quantiteConsommee, 1);
+  assert.equal(liberation.action, 'liberer');
+  assert.equal(liberation.produitsDetail[0].quantiteReservee, 0);
+  assert.equal(campagne.produitsDetail[0].quantiteReservee, 1);
+  assert.equal(campagne.produitsDetail[0].quantiteConsommee, 0);
+
+  const sansPaiement = {
+    ...reservation,
+    paymentIntentId: null,
+  };
+  const liberationAbsente = deciderLiberationFlash({
+    ...commun,
+    reservation: sansPaiement,
+    paymentIntentId: '',
+    montantIntent: 9000,
+    absencePaymentIntentProuvee: true,
+    campaignIdAttendu: 'campagne-1',
+    documentCampaignId: 'campagne-1',
+  });
+  assert.equal(liberationAbsente.action, 'liberer');
+  assert.equal(
+    deciderLiberationFlash({
+      ...commun,
+      paymentIntentId: '',
+      montantIntent: 9000,
+      absencePaymentIntentProuvee: true,
+      campaignIdAttendu: 'campagne-1',
+      documentCampaignId: 'campagne-1',
+    }).action,
+    'refuser'
+  );
 });
 
 test('une campagne payable ou à date illisible bloque sans fermeture partielle', async () => {
