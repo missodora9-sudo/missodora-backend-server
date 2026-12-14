@@ -3259,17 +3259,14 @@ if (!Number.isSafeInteger(totalCents)) {
     const identifiants = new Set(
       revendications.map((ligne) => String(ligne.article.campaignId || '').trim())
     );
-    if (identifiants.has('') || identifiants.size !== 1) {
-      if (identifiants.has('') || process.env.MISSODORA_ENV !== 'test') {
-        throw erreurMontant(
-          identifiants.has('') ? 400 : 409,
-          identifiants.has('') ? 'CAMPAGNE_FLASH_REQUISE' : 'CAMPAGNES_FLASH_MULTIPLES',
-          identifiants.has('')
-            ? 'La campagne flash est obligatoire pour cet article.'
-            : 'Un paiement ne peut contenir qu’une seule campagne flash.'
-        );
-      }
-
+    if (identifiants.has('')) {
+      throw erreurMontant(
+        400,
+        'CAMPAGNE_FLASH_REQUISE',
+        'La campagne flash est obligatoire pour cet article.'
+      );
+    }
+    if (identifiants.size !== 1) {
       const groupes = [];
       for (const campaignId of identifiants) {
         const campagneSnap = await db.collection('flash_sale_campaigns').doc(campaignId).get();

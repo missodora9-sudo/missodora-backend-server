@@ -2592,7 +2592,7 @@ function chargerReservationFlashTransaction() {
   const debut = source.indexOf('function refusFlashTransaction');
   const fin = source.indexOf("app.post('/create-payment-intent'");
   assert.ok(debut > 0 && fin > debut);
-  assert.equal(source.includes('CAMPAGNES_FLASH_MULTIPLES'), true);
+  assert.equal(source.includes('CAMPAGNES_FLASH_MULTIPLES'), false);
   return new Function(
     'normaliserGroupesReservation',
     'preparerReservationFlash',
@@ -4653,14 +4653,29 @@ test('le mode test isolé réserve deux campagnes sur un seul paiement', async (
 
   try {
     process.env.MISSODORA_ENV = 'production';
-    const refuse = creerFausseBase();
-    poserCampagneOuverte(refuse, 'campagne-a', ligneA);
-    poserCampagneOuverte(refuse, 'campagne-b', ligneB);
-    await assert.rejects(
-      () => recalculerSur(refuse, commande),
-      (error) => error.code === 'CAMPAGNES_FLASH_MULTIPLES' && error.status === 409
+    const production = creerFausseBase();
+    poserCampagneOuverte(production, 'campagne-a', ligneA);
+    poserCampagneOuverte(production, 'campagne-b', ligneB);
+    const resultatProduction = await recalculerSur(production, commande);
+    assert.equal(Object.prototype.hasOwnProperty.call(resultatProduction.flash, 'campaignId'), false);
+    assert.deepEqual(
+      resultatProduction.flash.groupes.map((groupe) => groupe.campaignId),
+      ['campagne-a', 'campagne-b']
     );
-    quotasInchanges(refuse, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
+    assert.equal(resultatProduction.montantCents, 17100);
+    quotasInchanges(production, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
+    await assert.rejects(
+      () => recalculerSur(production, {
+        articles: [{
+          productId: '101',
+          contenance: '50ml',
+          quantite: 1,
+          estVenteFlash: true,
+        }],
+      }),
+      (error) => error.code === 'CAMPAGNE_FLASH_REQUISE' && error.status === 400
+    );
+    quotasInchanges(production, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
 
     process.env.MISSODORA_ENV = 'test';
     const unique = creerFausseBase();
@@ -4768,6 +4783,168 @@ test('le mode test isolé réserve deux campagnes sur un seul paiement', async (
     );
     quotasInchanges(incoherente, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
   } finally {
+    if (precedent === undefined) delete process.env.MISSODORA_ENV;
+    else process.env.MISSODORA_ENV = precedent;
+  }
+});
+
+function misesAJourCampagnes(base) {
+  return base.historique.at(-1)
+    .filter((operation) => (
+      operation.type === 'update'
+      && String(operation.path || '').startsWith('flash_sale_campaigns/')
+    ))
+    .map((operation) => operation.path)
+    .sort();
+}
+
+function interdireReseau() {
+  const http = require('node:http');
+  const https = require('node:https');
+  const originaux = {
+    httpRequest: http.request,
+    httpGet: http.get,
+    httpsRequest: https.request,
+    httpsGet: https.get,
+    fetch: globalThis.fetch,
+  };
+  const interdire = () => {
+    throw new Error('RESEAU_INTERDIT');
+  };
+  http.request = interdire;
+  http.get = interdire;
+  https.request = interdire;
+  https.get = interdire;
+  globalThis.fetch = interdire;
+  return () => {
+    http.request = originaux.httpRequest;
+    http.get = originaux.httpGet;
+    https.request = originaux.httpsRequest;
+    https.get = originaux.httpsGet;
+    globalThis.fetch = originaux.fetch;
+  };
+}
+
+async function preparerDeuxCampagnesProduction(idA, idB) {
+  const base = creerFausseBase();
+  poserCampagneOuverte(base, idA, ligneCompteur('101', '50ml', 79, 5, 0, 0));
+  poserCampagneOuverte(base, idB, ligneCompteur('102', '50ml', 89, 5, 0, 0));
+  const recalcul = await recalculerSur(base, {
+    articles: [
+      articleFlash('101', '50ml', idA, 79),
+      articleFlash('102', '50ml', idB, 89),
+    ],
+  });
+  assert.equal(process.env.MISSODORA_ENV, 'production');
+  assert.equal(Object.prototype.hasOwnProperty.call(recalcul.flash, 'campaignId'), false);
+  assert.deepEqual(recalcul.flash.groupes.map((groupe) => groupe.campaignId), [idA, idB]);
+  assert.equal(recalcul.montantCents, 16800);
+  const lecture = await reserverMontantCalcule(base, recalcul.flash, recalcul.montantCents);
+  assert.equal(lecture.ok, true);
+  assert.deepEqual(lecture.champsTentative.flashCampaignIds, [idA, idB]);
+  assert.equal(lecture.champsTentative.flashCampaignId, undefined);
+  const reservation = base.lireChemin('flash_sale_reservations/attempt-1');
+  assert.equal(reservation.status, 'reserved');
+  assert.equal(reservation.campaignId, undefined);
+  assert.equal(reservation.groupes.length, 2);
+  quotasInchanges(base, [[idA, 1, 0], [idB, 1, 0]]);
+  assert.deepEqual(
+    misesAJourCampagnes(base),
+    [`flash_sale_campaigns/${idA}`, `flash_sale_campaigns/${idB}`].sort()
+  );
+  operationsSansLectureApresEcriture(base.historique.at(-1));
+  return { base, recalcul };
+}
+
+test('deux campagnes parcourent le paiement complet lorsque MISSODORA_ENV vaut production', async () => {
+  const precedent = process.env.MISSODORA_ENV;
+  const retablirReseau = interdireReseau();
+  process.env.MISSODORA_ENV = 'production';
+  try {
+    assert.equal(absenceCreationStripe(erreurStripeDefinitive), true);
+    assert.equal(
+      absenceCreationStripe(erreurCreationStripe('StripeConnectionError', 'connection_error', undefined)),
+      false
+    );
+
+    const succes = await preparerDeuxCampagnesProduction('prod-succes-a', 'prod-succes-b');
+    poserTentativeCreation(succes.base, {
+      flashCampaignIds: ['prod-succes-a', 'prod-succes-b'],
+      amountCents: succes.recalcul.montantCents,
+    });
+    const finalisation = await finaliserMontant(succes.base, succes.recalcul.montantCents);
+    assert.equal(finalisation.ok, true);
+    await recevoirSucces(succes.base, { montant: succes.recalcul.montantCents, eventId: 'evt-prod-succes' });
+    quotasInchanges(succes.base, [['prod-succes-a', 0, 1], ['prod-succes-b', 0, 1]]);
+    assert.deepEqual(
+      misesAJourCampagnes(succes.base),
+      ['flash_sale_campaigns/prod-succes-a', 'flash_sale_campaigns/prod-succes-b']
+    );
+    assert.equal(succes.base.lireChemin('flash_sale_reservations/attempt-1').status, 'consumed');
+    assert.equal(succes.base.lireChemin('commandes/cmd-1').statut, 'payée');
+    assert.equal(succes.base.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'succeeded');
+    assert.equal(succes.base.lireChemin('stripe_webhook_events/evt-prod-succes').status, 'processed');
+    await recevoirSucces(succes.base, { montant: succes.recalcul.montantCents, eventId: 'evt-prod-succes' });
+    await recevoirSucces(succes.base, { montant: succes.recalcul.montantCents, eventId: 'evt-prod-succes-2' });
+    quotasInchanges(succes.base, [['prod-succes-a', 0, 1], ['prod-succes-b', 0, 1]]);
+    assert.equal(succes.base.lireChemin('flash_sale_reservations/attempt-1').status, 'consumed');
+    assert.equal(succes.base.lireChemin('stripe_webhook_events/evt-prod-succes-2').status, 'already_paid');
+
+    const annulation = await preparerDeuxCampagnesProduction('prod-annule-a', 'prod-annule-b');
+    poserTentativeCreation(annulation.base, {
+      flashCampaignIds: ['prod-annule-a', 'prod-annule-b'],
+      amountCents: annulation.recalcul.montantCents,
+    });
+    assert.equal((await finaliserMontant(annulation.base, annulation.recalcul.montantCents)).ok, true);
+    await recevoirAnnulation(annulation.base, {
+      montant: annulation.recalcul.montantCents,
+      eventId: 'evt-prod-annule',
+    });
+    quotasInchanges(annulation.base, [['prod-annule-a', 0, 0], ['prod-annule-b', 0, 0]]);
+    assert.deepEqual(
+      misesAJourCampagnes(annulation.base),
+      ['flash_sale_campaigns/prod-annule-a', 'flash_sale_campaigns/prod-annule-b']
+    );
+    assert.equal(annulation.base.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+    assert.equal(annulation.base.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'canceled');
+    await recevoirAnnulation(annulation.base, {
+      montant: annulation.recalcul.montantCents,
+      eventId: 'evt-prod-annule',
+    });
+    await recevoirAnnulation(annulation.base, {
+      montant: annulation.recalcul.montantCents,
+      eventId: 'evt-prod-annule-2',
+    });
+    quotasInchanges(annulation.base, [['prod-annule-a', 0, 0], ['prod-annule-b', 0, 0]]);
+    assert.equal(annulation.base.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+
+    const echec = await preparerDeuxCampagnesProduction('prod-echec-a', 'prod-echec-b');
+    poserTentativeCreation(echec.base, {
+      flashCampaignIds: ['prod-echec-a', 'prod-echec-b'],
+      amountCents: echec.recalcul.montantCents,
+    });
+    await recevoirEchecCreation(echec.base, { stripeError: erreurStripeDefinitive });
+    quotasInchanges(echec.base, [['prod-echec-a', 0, 0], ['prod-echec-b', 0, 0]]);
+    assert.deepEqual(
+      misesAJourCampagnes(echec.base),
+      ['flash_sale_campaigns/prod-echec-a', 'flash_sale_campaigns/prod-echec-b']
+    );
+    assert.equal(echec.base.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+    assert.equal(echec.base.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'refused');
+
+    const incertain = await preparerDeuxCampagnesProduction('prod-incertain-a', 'prod-incertain-b');
+    poserTentativeCreation(incertain.base, {
+      flashCampaignIds: ['prod-incertain-a', 'prod-incertain-b'],
+      amountCents: incertain.recalcul.montantCents,
+    });
+    await recevoirEchecCreation(incertain.base, {
+      stripeError: erreurCreationStripe('StripeConnectionError', 'connection_error', undefined),
+    });
+    quotasInchanges(incertain.base, [['prod-incertain-a', 1, 0], ['prod-incertain-b', 1, 0]]);
+    assert.equal(incertain.base.lireChemin('flash_sale_reservations/attempt-1').status, 'reserved');
+    assert.equal(incertain.base.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'uncertain');
+  } finally {
+    retablirReseau();
     if (precedent === undefined) delete process.env.MISSODORA_ENV;
     else process.env.MISSODORA_ENV = precedent;
   }
