@@ -4941,11 +4941,14 @@ app.delete('/admin/flash-sale', requireAdmin, async (req, res) => {
       return res.status(503).json({ error: 'Firestore indisponible' });
     }
 
-    await retirerProjectionFlash({
+    const resultat = await retirerProjectionFlash({
       db,
       adminUid: req.adminUid,
+      campaignId: typeof req.query?.campaignId === 'string'
+        ? req.query.campaignId
+        : req.body?.campaignId,
     });
-    return res.json({ success: true });
+    return res.json({ success: true, supprimee: resultat.supprimee });
   } catch (error) {
     return envoyerResultatCampagne(res, error);
   }

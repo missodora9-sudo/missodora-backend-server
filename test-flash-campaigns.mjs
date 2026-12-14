@@ -171,6 +171,12 @@ function creerFausseBase(documentsInitiaux = {}) {
               };
             },
             create(ref, data) {
+              if (ecritureInterdite === 'create') {
+                ecritureInterdite = null;
+                const error = new Error('Écriture interrompue');
+                error.code = 'ECRITURE_INTERROMPUE';
+                throw error;
+              }
               ecritureCommencee = true;
               operations.push({ type: 'create', path: ref.path });
               if (docs.has(ref.path) || enAttente.some((item) => item.path === ref.path)) {
@@ -767,7 +773,15 @@ test('publie un brouillon avec une date serveur et la projection exacte', async 
   assert.equal(resultat.campagne.produitsDetail[0].quantiteConsommee, 0);
   assert.equal(resultat.campagne.produitsDetail[0].quotaInitial, campagne.produitsDetail[0].quotaInitial);
   assert.deepEqual(resultat.projection, construireProjectionActiveSale(resultat.campagne));
-  assert.deepEqual(base.lireChemin('flash_sales/active_sale'), resultat.projection);
+  assert.deepEqual(Object.keys(resultat.projection).sort(), ['campaignId', 'endTimestamp', 'produitsDetail']);
+  assert.deepEqual(
+    Object.keys(resultat.projection.produitsDetail[0]).sort(),
+    ['contenance', 'flashId', 'prixFlash', 'productId']
+  );
+  assert.equal(resultat.projection.produitsDetail[0].quotaInitial, undefined);
+  assert.equal(resultat.projection.produitsDetail[0].quantiteReservee, undefined);
+  assert.equal(resultat.projection.produitsDetail[0].quantiteConsommee, undefined);
+  assert.deepEqual(base.lireChemin('flash_sales/campagne-1'), resultat.projection);
 
   const stockee = base.lireChemin('flash_sale_campaigns/campagne-1');
   assert.equal(stockee.status, 'active');
@@ -775,8 +789,9 @@ test('publie un brouillon avec une date serveur et la projection exacte', async 
   assert.equal(stockee.produitsDetail[0].quantiteReservee, 0);
   assert.deepEqual(
     base.historique.at(-1).map((operation) => operation.type),
-    ['read', 'read', 'read', 'update', 'set']
+    ['read', 'read', 'read', 'update', 'create']
   );
+  verifierZoneIntouchable(base);
   operationsSansLectureApresEcriture(base.historique.at(-1));
   verifierStockIntact(base);
 });
@@ -812,13 +827,19 @@ test('une campagne fermée, déjà publiée ou seconde active n\'est pas réécr
     genererIdentifiant: identifiants('campagne-3', 'flash-campagne-3', 'flash-ligne-3'),
   }));
   const concurrence = await rejet(publier(base, autre.campaignId));
-  assert.equal(concurrence.code, 'CAMPAGNE_ACTIVE_EXISTANTE');
+  assert.equal(concurrence.code, 'COMBINAISON_DEJA_ACTIVE');
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-3').status, 'draft');
-  assert.equal(base.lireChemin('flash_sales/active_sale').campaignId, 'campagne-2');
-  verifierStockIntact(base);
+  assert.equal(base.lireChemin('flash_sales/campagne-3'), undefined);
+  assert.equal(base.lireChemin('flash_sale_campaigns/campagne-2').endTimestamp, fin);
+  assert.deepEqual(
+    base.lireChemin('flash_sale_campaigns/campagne-2').produitsDetail,
+    premiere.campagne.produitsDetail
+  );
+  assert.equal(base.lireChemin('flash_sales/campagne-2').campaignId, 'campagne-2');
+  verifierZoneIntouchable(base);
 });
 
-test('deux publications simultanées n\'activent qu\'une campagne', async () => {
+test('deux publications simultanées de la même combinaison n\'en activent qu\'une', async () => {
   const base = baseProtegee();
   const premiere = await creerCampagneBrouillon(demande(base));
   const seconde = await creerCampagneBrouillon(demande(base, {
@@ -834,7 +855,7 @@ test('deux publications simultanées n\'activent qu\'une campagne', async () => 
 
   assert.equal(reussites.length, 1);
   assert.equal(echecs.length, 1);
-  assert.equal(echecs[0].reason.code, 'CAMPAGNE_ACTIVE_EXISTANTE');
+  assert.equal(echecs[0].reason.code, 'COMBINAISON_DEJA_ACTIVE');
   assert.ok(base.lireConflits() >= 1);
 
   const actives = ['campagne-1', 'campagne-2'].filter((id) => {
@@ -842,55 +863,70 @@ test('deux publications simultanées n\'activent qu\'une campagne', async () => 
     return campagne.status === 'active' && campagne.published === true;
   });
   assert.deepEqual(actives, [reussites[0].value.campagne.campaignId]);
-  assert.equal(
-    base.lireChemin('flash_sales/active_sale').campaignId,
-    reussites[0].value.campagne.campaignId
-  );
-  verifierStockIntact(base);
+  const gagnante = reussites[0].value.campagne.campaignId;
+  const perdante = gagnante === 'campagne-1' ? 'campagne-2' : 'campagne-1';
+  assert.equal(base.lireChemin(`flash_sale_campaigns/${perdante}`).status, 'draft');
+  assert.equal(base.lireChemin(`flash_sales/${perdante}`), undefined);
+  assert.equal(base.lireChemin(`flash_sales/${gagnante}`).campaignId, gagnante);
+  assert.equal(base.lireChemin(`flash_sales/${gagnante}`).produitsDetail[0].quotaInitial, undefined);
+  verifierZoneIntouchable(base);
 });
 
-test('le retrait de projection refuse une campagne payable et une course avec publication', async () => {
+test('le retrait vise une seule projection et laisse active_sale intacte', async () => {
   const base = baseProtegee();
   const campagne = await creerCampagneBrouillon(demande(base));
   const instant = 1_700_000_000_000;
   await publier(base, campagne.campaignId, instant);
-  const projection = base.lireChemin('flash_sales/active_sale');
+  const avantCampagne = base.lireChemin('flash_sale_campaigns/campagne-1');
+  const projection = base.lireChemin('flash_sales/campagne-1');
 
-  const refus = await rejet(retirerProjectionFlash({
+  const reserve = await rejet(retirerProjectionFlash({
     db: base.db,
     adminUid: ADMIN,
-    maintenantMs: instant,
+    campaignId: 'active_sale',
   }));
-  assert.equal(refus.code, 'PROJECTION_PROTEGEE');
-  assert.equal(refus.status, 409);
-  assert.deepEqual(base.lireChemin('flash_sales/active_sale'), projection);
+  assert.equal(reserve.code, 'IDENTIFIANT_RESERVE');
+  assert.equal(reserve.status, 409);
+  assert.deepEqual(base.lireChemin('flash_sales/campagne-1'), projection);
+  verifierZoneIntouchable(base);
+
+  const enCours = await rejet(retirerProjectionFlash({
+    db: base.db,
+    adminUid: ADMIN,
+    campaignId: 'campagne-1',
+    maintenantMs: instant + 60_000,
+  }));
+  assert.equal(enCours.code, 'PROJECTION_PROTEGEE');
+  assert.equal(enCours.status, 409);
+  assert.deepEqual(base.lireChemin('flash_sales/campagne-1'), projection);
+  assert.deepEqual(base.lireChemin('flash_sale_campaigns/campagne-1'), avantCampagne);
   assert.deepEqual(base.historique.at(-1).map((operation) => operation.type), ['read', 'read']);
-  verifierStockIntact(base);
+  verifierZoneIntouchable(base);
 
-  const courseBase = baseProtegee();
-  const concurrente = await creerCampagneBrouillon(demande(courseBase));
-  const course = await Promise.allSettled([
-    publier(courseBase, concurrente.campaignId, instant),
-    retirerProjectionFlash({
-      db: courseBase.db,
-      adminUid: ADMIN,
-      maintenantMs: instant,
-    }),
-  ]);
-  const publication = course[0];
-  const suppression = course[1];
+  const resultat = await retirerProjectionFlash({
+    db: base.db,
+    adminUid: ADMIN,
+    campaignId: 'campagne-1',
+    maintenantMs: avantCampagne.endTimestamp,
+  });
+  assert.equal(resultat.supprimee, true);
+  assert.equal(base.lireChemin('flash_sales/campagne-1'), undefined);
+  assert.deepEqual(base.lireChemin('flash_sale_campaigns/campagne-1'), avantCampagne);
+  assert.deepEqual(base.historique.at(-1).map((operation) => operation.type), ['read', 'read', 'delete']);
+  verifierZoneIntouchable(base);
 
-  assert.equal(publication.status, 'fulfilled');
-  assert.equal(publication.value.campagne.status, 'active');
-  assert.equal(
-    courseBase.lireChemin('flash_sales/active_sale').campaignId,
-    concurrente.campaignId
-  );
-  if (suppression.status === 'rejected') {
-    assert.equal(suppression.reason.code, 'PROJECTION_PROTEGEE');
-  }
-  assert.ok(courseBase.lireConflits() >= 1);
-  verifierStockIntact(courseBase);
+  const autre = baseProtegee();
+  autre.poser('flash_sales/campagne-autre', { campaignId: 'campagne-autre', endTimestamp: instant });
+  await retirerProjectionFlash({
+    db: autre.db,
+    adminUid: ADMIN,
+    campaignId: 'campagne-1',
+  });
+  assert.deepEqual(autre.lireChemin('flash_sales/campagne-autre'), {
+    campaignId: 'campagne-autre',
+    endTimestamp: instant,
+  });
+  verifierZoneIntouchable(autre);
 });
 
 test('une durée stockée illisible ne publie pas', async () => {
@@ -938,7 +974,7 @@ function poserActive(base, id, champs = {}) {
   base.poser(`flash_sale_campaigns/${id}`, document);
 }
 
-test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvelle est publiée', async () => {
+test('une campagne expirée reste intacte et sa combinaison redevient publiable', async () => {
   const base = baseProtegee();
   const instant = 1_700_000_000_000;
   const produits = [ligneQuota(2, 1)];
@@ -960,10 +996,10 @@ test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvell
   const resultat = await publier(base, brouillon.campaignId, instant);
   const expiree = base.lireChemin('flash_sale_campaigns/expiree');
 
-  assert.equal(expiree.status, 'closed');
-  assert.equal(expiree.published, false);
-  assert.equal(expiree.closedBy, ADMIN);
-  assert.equal(expiree.closedAt.getTime(), instant);
+  assert.equal(expiree.status, 'active');
+  assert.equal(expiree.published, true);
+  assert.equal(expiree.endTimestamp, instant - 1);
+  assert.equal(expiree.closedBy, undefined);
   assert.deepEqual(expiree.produitsDetail, produits);
   assert.equal(base.lireChemin('flash_sale_campaigns/non-publiee').status, 'active');
   assert.deepEqual(
@@ -972,10 +1008,12 @@ test('une campagne expirée est fermée sans toucher aux quotas, puis la nouvell
   );
   assert.equal(resultat.campagne.status, 'active');
   assert.equal(resultat.campagne.endTimestamp, instant + 24 * 60 * 60 * 1000);
-  assert.deepEqual(base.lireChemin('flash_sales/active_sale'), resultat.projection);
+  assert.equal(base.lireChemin('flash_sales/campagne-nouvelle').campaignId, 'campagne-nouvelle');
+  assert.equal(base.lireChemin('flash_sales/expiree'), undefined);
+  verifierZoneIntouchable(base);
   assert.deepEqual(
     base.historique.at(-1).map((operation) => operation.type),
-    ['read', 'read', 'read', 'update', 'update', 'set']
+    ['read', 'read', 'read', 'update', 'create']
   );
   operationsSansLectureApresEcriture(base.historique.at(-1));
   verifierStockIntact(base);
@@ -1123,33 +1161,33 @@ test('les décideurs flash exigent une identité vérifiée et la même campagne
   );
 });
 
-test('une campagne payable ou à date illisible bloque sans fermeture partielle', async () => {
+test('une combinaison encore occupée bloque sans fermeture partielle', async () => {
   const instant = 1_700_000_000_000;
   const cas = [
     {
       nom: 'payable',
       endTimestamp: instant + 60_000,
-      code: 'CAMPAGNE_ACTIVE_EXISTANTE',
+      code: 'COMBINAISON_DEJA_ACTIVE',
     },
     {
       nom: 'absente',
       endTimestamp: undefined,
-      code: 'EXPIRATION_INDETERMINEE',
+      code: 'COMBINAISON_DEJA_ACTIVE',
     },
     {
       nom: 'nulle',
       endTimestamp: null,
-      code: 'EXPIRATION_INDETERMINEE',
+      code: 'COMBINAISON_DEJA_ACTIVE',
     },
     {
       nom: 'texte',
       endTimestamp: '1700000000000',
-      code: 'EXPIRATION_INDETERMINEE',
+      code: 'COMBINAISON_DEJA_ACTIVE',
     },
     {
       nom: 'infinie',
       endTimestamp: Number.POSITIVE_INFINITY,
-      code: 'EXPIRATION_INDETERMINEE',
+      code: 'COMBINAISON_DEJA_ACTIVE',
     },
   ];
 
@@ -1200,14 +1238,18 @@ test('une campagne payable ou à date illisible bloque sans fermeture partielle'
     genererIdentifiant: identifiants('brouillon-incoherent', 'flash-incoherent', 'ligne-incoherent'),
   }));
   const avantIncoherente = incoherent.lireChemin('flash_sale_campaigns/future-vide');
-  const erreurIncoherente = await rejet(publier(
+  const publiee = await publier(
     incoherent,
     brouillonIncoherent.campaignId,
     instant
-  ));
-  assert.equal(erreurIncoherente.code, 'CAMPAGNE_ACTIVE_INCOHERENTE');
+  );
+  assert.equal(publiee.campagne.status, 'active');
+  assert.equal(
+    incoherent.lireChemin('flash_sale_campaigns/brouillon-incoherent').status,
+    'active'
+  );
   assert.deepEqual(incoherent.lireChemin('flash_sale_campaigns/future-vide'), avantIncoherente);
-  verifierStockIntact(incoherent);
+  verifierZoneIntouchable(incoherent);
 });
 
 test('une réservation concurrente et une écriture interrompue ne perdent aucun quota', async () => {
@@ -1237,8 +1279,9 @@ test('une réservation concurrente et une écriture interrompue ne perdent aucun
 
   const expiree = base.lireChemin('flash_sale_campaigns/expiree');
   assert.equal(course[0].campagne.status, 'active');
-  assert.equal(expiree.status, 'closed');
-  assert.equal(expiree.published, false);
+  assert.equal(expiree.status, 'active');
+  assert.equal(expiree.published, true);
+  assert.equal(expiree.endTimestamp, instant - 1);
   assert.equal(expiree.produitsDetail[0].quotaInitial, 5);
   assert.equal(expiree.produitsDetail[0].quantiteReservee, 3);
   assert.equal(expiree.produitsDetail[0].quantiteConsommee, 1);
@@ -1257,11 +1300,15 @@ test('une réservation concurrente et une écriture interrompue ne perdent aucun
   const avantExpiree = interrompue.lireChemin('flash_sale_campaigns/expiree');
   const avantBrouillon = interrompue.lireChemin(`flash_sale_campaigns/${brouillonInterrompu.campaignId}`);
   const avantProjection = interrompue.lireChemin('flash_sales/active_sale');
-  interrompue.interrompreProchaineEcriture('set');
+  interrompue.interrompreProchaineEcriture('create');
 
   const erreur = await rejet(publier(interrompue, brouillonInterrompu.campaignId, instant));
 
   assert.equal(erreur.code, 'ECRITURE_INTERROMPUE');
+  assert.equal(
+    interrompue.lireChemin(`flash_sales/${brouillonInterrompu.campaignId}`),
+    undefined
+  );
   assert.deepEqual(interrompue.lireChemin('flash_sale_campaigns/expiree'), avantExpiree);
   assert.deepEqual(
     interrompue.lireChemin(`flash_sale_campaigns/${brouillonInterrompu.campaignId}`),
@@ -1269,6 +1316,83 @@ test('une réservation concurrente et une écriture interrompue ne perdent aucun
   );
   assert.deepEqual(interrompue.lireChemin('flash_sales/active_sale'), avantProjection);
   verifierStockIntact(interrompue);
+});
+
+test('des campagnes différentes coexistent sans modifier la première ni active_sale', async () => {
+  const instant = 1_700_000_000_000;
+  const base = baseProtegee();
+  const prix100 = prixParContenance['DUBAI OUD ROYAL']['100ml'];
+  const premiere = await creerCampagneBrouillon(demande(base, {
+    genererIdentifiant: identifiants('campagne-a', 'flash-a', 'ligne-a'),
+  }));
+  const publiee = await publier(base, premiere.campaignId, instant);
+  const avant = base.lireChemin('flash_sale_campaigns/campagne-a');
+
+  const autreProduit = await creerCampagneBrouillon(demande(base, {
+    produitsDetail: [ligneValide({
+      productId: '102',
+      contenance: '100ml',
+      prixFlash: 100,
+    })],
+    genererIdentifiant: identifiants('campagne-b', 'flash-b', 'ligne-b'),
+  }));
+  const autreContenance = await creerCampagneBrouillon(demande(base, {
+    produitsDetail: [ligneValide({
+      contenance: '100ml',
+      prixFlash: Math.min(90, prix100 - 1),
+    })],
+    genererIdentifiant: identifiants('campagne-c', 'flash-c', 'ligne-c'),
+  }));
+
+  const produitDifferent = await publier(base, autreProduit.campaignId, instant);
+  const contenanceDifferente = await publier(base, autreContenance.campaignId, instant);
+  assert.equal(produitDifferent.campagne.status, 'active');
+  assert.equal(contenanceDifferente.campagne.status, 'active');
+  assert.deepEqual(base.lireChemin('flash_sale_campaigns/campagne-a'), avant);
+  assert.equal(avant.endTimestamp, publiee.campagne.endTimestamp);
+  assert.equal(base.lireChemin('flash_sales/campagne-b').produitsDetail[0].productId, '102');
+  assert.equal(base.lireChemin('flash_sales/campagne-c').produitsDetail[0].contenance, '100ml');
+  for (const id of ['campagne-b', 'campagne-c']) {
+    const ligne = base.lireChemin(`flash_sales/${id}`).produitsDetail[0];
+    assert.equal(ligne.quotaInitial, undefined);
+    assert.equal(ligne.quantiteReservee, undefined);
+    assert.equal(ligne.quantiteConsommee, undefined);
+  }
+  verifierZoneIntouchable(base);
+
+  const courseBase = baseProtegee();
+  const gauche = await creerCampagneBrouillon(demande(courseBase, {
+    genererIdentifiant: identifiants('course-1', 'flash-course-1', 'ligne-course-1'),
+  }));
+  const droite = await creerCampagneBrouillon(demande(courseBase, {
+    produitsDetail: [ligneValide({
+      contenance: '100ml',
+      prixFlash: Math.min(90, prix100 - 1),
+    })],
+    genererIdentifiant: identifiants('course-2', 'flash-course-2', 'ligne-course-2'),
+  }));
+  const course = await Promise.all([
+    publier(courseBase, gauche.campaignId, instant),
+    publier(courseBase, droite.campaignId, instant),
+  ]);
+  assert.equal(course[0].campagne.status, 'active');
+  assert.equal(course[1].campagne.status, 'active');
+  assert.equal(courseBase.lireChemin('flash_sales/course-1').campaignId, 'course-1');
+  assert.equal(courseBase.lireChemin('flash_sales/course-2').campaignId, 'course-2');
+  verifierZoneIntouchable(courseBase);
+
+  const reserve = baseProtegee();
+  reserve.poser('flash_sale_campaigns/active_sale', {
+    campaignId: 'active_sale',
+    status: 'draft',
+    published: false,
+    dureeHeures: 24,
+    produitsDetail: [ligneQuota(0, 0)],
+  });
+  const identifiant = await rejet(publier(reserve, 'active_sale', instant));
+  assert.equal(identifiant.code, 'IDENTIFIANT_RESERVE');
+  assert.equal(reserve.lireChemin('flash_sale_campaigns/active_sale').status, 'draft');
+  verifierZoneIntouchable(reserve);
 });
 
 test('les routes admin et la publication sont bien branchées dans server.js', () => {

@@ -445,15 +445,19 @@ try {
   const echecs = course.filter((item) => item.status === 409);
   const gagante = reussites[0]?.json?.campagne;
   const finAttendue = 24 * 60 * 60 * 1000;
-  const projectionCourse = await db.collection('flash_sales').doc('active_sale').get();
+  const projectionCourse = gagante?.campaignId
+    ? await db.collection('flash_sales').doc(gagante.campaignId).get()
+    : { exists: false, data: () => null };
+  const venteApresCourse = await db.collection('flash_sales').doc('active_sale').get();
   const stockApresCourse = await db.collection('produits').doc('101').get();
+  const lignePublique = projectionCourse.data()?.produitsDetail?.[0];
   noter(
-    'une seule publication simultanee',
+    'une seule publication simultanee de la meme combinaison',
     premierBrouillon.status === 201
       && secondBrouillon.status === 201
       && reussites.length === 1
       && echecs.length === 1
-      && echecs[0].json?.error === 'CAMPAGNE_ACTIVE_EXISTANTE'
+      && echecs[0].json?.error === 'COMBINAISON_DEJA_ACTIVE'
       && gagante?.status === 'active'
       && gagante?.published === true
       && gagante?.publishedBy === 'admin-flash-http'
@@ -462,7 +466,10 @@ try {
       && gagante.endTimestamp <= apresCourse + finAttendue + 5000
       && projectionCourse.data()?.campaignId === gagante.campaignId
       && projectionCourse.data()?.endTimestamp === gagante.endTimestamp
-      && JSON.stringify(projectionCourse.data()?.produitsDetail) === JSON.stringify(gagante.produitsDetail)
+      && lignePublique?.quotaInitial === undefined
+      && lignePublique?.quantiteReservee === undefined
+      && lignePublique?.quantiteConsommee === undefined
+      && memeDocument(venteApresCourse.data(), leurreVente)
       && memeDocument(stockApresCourse.data(), leurreProduit),
     `statuts ${course.map((item) => item.status).join(',')}`
   );
@@ -493,23 +500,29 @@ try {
   );
   const brouillonRestant = await db.collection('flash_sale_campaigns').doc(idTroisieme).get();
   noter(
-    'deuxieme campagne active refusee',
+    'meme combinaison refusee',
     troisieme.status === 201
       && secondeActive.status === 409
-      && secondeActive.json?.error === 'CAMPAGNE_ACTIVE_EXISTANTE'
+      && secondeActive.json?.error === 'COMBINAISON_DEJA_ACTIVE'
       && brouillonRestant.data()?.status === 'draft',
     `statut ${secondeActive.status}`
   );
 
-  const projectionAvantSuppression = JSON.stringify(projectionCourse.data());
   const suppression = await appel('DELETE', '/admin/flash-sale', { token: adminToken });
+  const suppressionReservee = await appel('DELETE', '/admin/flash-sale?campaignId=active_sale', {
+    token: adminToken,
+  });
   const projectionApresSuppression = await db.collection('flash_sales').doc('active_sale').get();
+  const projectionGagante = await db.collection('flash_sales').doc(gagante.campaignId).get();
   const stockFinal = await db.collection('produits').doc('101').get();
   noter(
-    'suppression refusee pendant une campagne payable',
-    suppression.status === 409
-      && suppression.json?.error === 'PROJECTION_PROTEGEE'
-      && JSON.stringify(projectionApresSuppression.data()) === projectionAvantSuppression
+    'suppression ne retire ni active_sale ni une autre campagne',
+    suppression.status === 400
+      && suppression.json?.error === 'CAMPAGNE_ID_REQUIS'
+      && suppressionReservee.status === 409
+      && suppressionReservee.json?.error === 'IDENTIFIANT_RESERVE'
+      && memeDocument(projectionApresSuppression.data(), leurreVente)
+      && projectionGagante.exists
       && memeDocument(stockFinal.data(), leurreProduit),
     `statut ${suppression.status}`
   );
@@ -520,7 +533,7 @@ try {
   })).json?.campagne?.campaignId;
   const courseSuppression = await Promise.allSettled([
     appel('POST', `/admin/flash-campaigns/${idCourseSuppression}/publish`, { token: adminToken }),
-    appel('DELETE', '/admin/flash-sale', { token: adminToken }),
+    appel('DELETE', '/admin/flash-sale?campaignId=active_sale', { token: adminToken }),
   ]);
   const publicationCourse = courseSuppression[0].status === 'fulfilled'
     ? courseSuppression[0].value
@@ -531,12 +544,11 @@ try {
     && gaganteToujoursLa.data()?.published === true
     && Number(gaganteToujoursLa.data()?.endTimestamp) > Date.now();
   noter(
-    'suppression concurrente ne retire pas la campagne payable',
+    'suppression concurrente ne retire pas active_sale',
     toujoursPayable
-      && apresCourseSuppression.exists
-      && apresCourseSuppression.data()?.campaignId === gagante.campaignId
+      && memeDocument(apresCourseSuppression.data(), leurreVente)
       && publicationCourse.status === 409
-      && publicationCourse.json?.error === 'CAMPAGNE_ACTIVE_EXISTANTE',
+      && publicationCourse.json?.error === 'COMBINAISON_DEJA_ACTIVE',
     `publication ${publicationCourse.status}`
   );
 
@@ -579,17 +591,17 @@ try {
   const illisibleBloquee = (await db.collection('flash_sale_campaigns').doc('active-illisible').get()).data();
   const projectionBloquee = await db.collection('flash_sales').doc('active_sale').get();
   noter(
-    'date illisible non fermee automatiquement',
+    'date illisible occupe encore sa combinaison',
     brouillonSuivant.status === 201
       && publicationBloquee.status === 409
-      && publicationBloquee.json?.error === 'EXPIRATION_INDETERMINEE'
+      && publicationBloquee.json?.error === 'COMBINAISON_DEJA_ACTIVE'
       && gaganteBloquee.status === 'active'
       && gaganteBloquee.published === true
       && gaganteBloquee.endTimestamp === finPassee
       && JSON.stringify(gaganteBloquee.produitsDetail) === JSON.stringify(produitsExpires)
       && illisibleBloquee.status === 'active'
       && illisibleBloquee.published === true
-      && projectionBloquee.data()?.campaignId === gagante.campaignId,
+      && memeDocument(projectionBloquee.data(), leurreVente),
     `statut ${publicationBloquee.status} ${publicationBloquee.json?.error || ''}`
   );
 
@@ -606,16 +618,17 @@ try {
   const projectionSuivante = await db.collection('flash_sales').doc('active_sale').get();
   const stockApresRemplacement = await db.collection('produits').doc('101').get();
   noter(
-    'campagne expiree fermee et nouvelle publiee',
+    'campagne expiree intacte et nouvelle publiee',
     publicationExpiree.status === 200
       && publicationExpiree.json?.campagne?.status === 'active'
       && publicationExpiree.json?.campagne?.campaignId === idSuivant
       && Number(publicationExpiree.json?.campagne?.endTimestamp) > Date.now()
-      && gaganteFermee.status === 'closed'
-      && gaganteFermee.published === false
-      && gaganteFermee.closedBy === 'admin-flash-http'
+      && gaganteFermee.status === 'active'
+      && gaganteFermee.published === true
+      && gaganteFermee.endTimestamp === finPassee
       && JSON.stringify(gaganteFermee.produitsDetail) === JSON.stringify(produitsExpires)
-      && projectionSuivante.data()?.campaignId === idSuivant
+      && (await db.collection('flash_sales').doc(idSuivant).get()).data()?.campaignId === idSuivant
+      && memeDocument(projectionSuivante.data(), leurreVente)
       && memeDocument(stockApresRemplacement.data(), leurreProduit),
     `statut ${publicationExpiree.status}`
   );
@@ -643,11 +656,7 @@ try {
         return data.published === true && Number(data.endTimestamp) > Date.now();
       });
       const stockIntact = produit.exists && memeDocument(produit.data(), leurreProduit);
-      const projectionCoherente = payables.length === 0
-        ? vente.exists && memeDocument(vente.data(), leurreVente)
-        : payables.length === 1
-          && vente.exists
-          && vente.data()?.campaignId === payables[0].id;
+      const projectionCoherente = vente.exists && memeDocument(vente.data(), leurreVente);
       const intacts = stockIntact && projectionCoherente;
       console.log(intacts
         ? 'FIN : stock intact et projection coherente.'

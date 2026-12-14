@@ -182,12 +182,36 @@ function construireProjectionActiveSale(campagne) {
     );
   }
 
+  const produitsDetail = (Array.isArray(campagne.produitsDetail) ? campagne.produitsDetail : [])
+    .map((ligne) => ({
+      productId: ligne.productId,
+      contenance: ligne.contenance,
+      prixFlash: ligne.prixFlash,
+      flashId: typeof ligne.flashId === 'string' ? ligne.flashId : null,
+    }));
+
   return {
     campaignId: campagne.campaignId,
-    flashId: campagne.flashId,
     endTimestamp: campagne.endTimestamp,
-    produitsDetail: campagne.produitsDetail,
+    produitsDetail,
   };
+}
+
+function cleProduitContenance(ligne) {
+  const productId = String(ligne?.productId ?? '').trim();
+  const contenance = typeof ligne?.contenance === 'string' ? ligne.contenance.trim() : '';
+  if (!productId || !contenance) return '';
+  return `${productId}::${contenance}`;
+}
+
+function combinaisonsProduit(campagne) {
+  const lignes = Array.isArray(campagne?.produitsDetail) ? campagne.produitsDetail : [];
+  return lignes.map(cleProduitContenance).filter(Boolean);
+}
+
+function campagneExpiree(campagne, instant) {
+  const fin = campagne?.endTimestamp;
+  return typeof fin === 'number' && Number.isFinite(fin) && fin <= instant;
 }
 
 async function creerCampagneBrouillon({
@@ -328,10 +352,18 @@ async function publierCampagneBrouillon({
     throw erreur(400, 'CAMPAGNE_ID_REQUIS', 'Identifiant de campagne obligatoire.');
   }
 
+  if (id === 'active_sale') {
+    throw erreur(
+      409,
+      'IDENTIFIANT_RESERVE',
+      'L\'identifiant active_sale est réservé et ne peut pas servir de campagne.'
+    );
+  }
+
   const campagnes = db.collection('flash_sale_campaigns');
   const ref = campagnes.doc(id);
   const requeteActives = campagnes.where('status', '==', STATUT_ACTIVE);
-  const projectionRef = db.collection('flash_sales').doc('active_sale');
+  const projectionRef = db.collection('flash_sales').doc(id);
 
   return db.runTransaction(async (transaction) => {
     const snap = await transaction.get(ref);
@@ -369,7 +401,7 @@ async function publierCampagneBrouillon({
       );
     }
 
-    const idsExpires = [];
+    const combinaisonsNouvelles = new Set(combinaisonsProduit(campagne));
     for (const docSnap of activesSnap.docs) {
       if (docSnap.id === id) {
         continue;
@@ -378,30 +410,17 @@ async function publierCampagneBrouillon({
       if (autre.status !== STATUT_ACTIVE || autre.published !== true) {
         continue;
       }
-      const fin = autre.endTimestamp;
-      if (typeof fin !== 'number' || !Number.isFinite(fin)) {
-        throw erreur(
-          409,
-          'EXPIRATION_INDETERMINEE',
-          'Une campagne active a une date de fin illisible. Elle ne peut pas être fermée automatiquement.'
-        );
-      }
-      if (fin <= instant) {
-        idsExpires.push(docSnap.id);
+      if (campagneExpiree(autre, instant)) {
         continue;
       }
-      if (campagneEstPayable(autre, instant)) {
+      const occupee = combinaisonsProduit(autre).find((cle) => combinaisonsNouvelles.has(cle));
+      if (occupee) {
         throw erreur(
           409,
-          'CAMPAGNE_ACTIVE_EXISTANTE',
-          'Une campagne flash est déjà active.'
+          'COMBINAISON_DEJA_ACTIVE',
+          'Cette combinaison produit et contenance est déjà proposée par une campagne active.'
         );
       }
-      throw erreur(
-        409,
-        'CAMPAGNE_ACTIVE_INCOHERENTE',
-        'Une campagne active publiée n\'est ni expirée ni payable. La publication est refusée.'
-      );
     }
 
     const duree = validerDureeHeures(campagne.dureeHeures);
@@ -437,47 +456,61 @@ async function publierCampagneBrouillon({
       throw erreur(500, 'PROJECTION_ILLISIBLE', 'Projection flash illisible.');
     }
 
-    const fermeture = {
-      status: STATUT_FERMEE,
-      published: false,
-      closedAt: new Date(instant),
-      closedBy: publishedBy,
-      updatedAt: new Date(instant),
-    };
-    for (const idExpire of idsExpires) {
-      transaction.update(campagnes.doc(idExpire), fermeture);
+    if (projectionSnap.exists) {
+      throw erreur(
+        409,
+        'PROJECTION_DEJA_EXISTANTE',
+        'Une projection existe déjà pour cette campagne.'
+      );
     }
+
     transaction.update(ref, maj);
-    transaction.set(projectionRef, projection);
+    transaction.create(projectionRef, projection);
 
     return { campagne: projetee, projection };
   });
 }
 
-async function retirerProjectionFlash({ db, adminUid, maintenantMs }) {
+async function retirerProjectionFlash({ db, adminUid, campaignId, maintenantMs }) {
   exigerAdminUid(adminUid);
-  const projectionRef = db.collection('flash_sales').doc('active_sale');
-  const requeteActives = db.collection('flash_sale_campaigns').where('status', '==', STATUT_ACTIVE);
+  const id = typeof campaignId === 'string' ? campaignId.trim() : '';
+
+  if (!id) {
+    throw erreur(400, 'CAMPAGNE_ID_REQUIS', 'Identifiant de campagne obligatoire.');
+  }
+
+  if (id === 'active_sale') {
+    throw erreur(
+      409,
+      'IDENTIFIANT_RESERVE',
+      'La projection active_sale ne peut pas être supprimée.'
+    );
+  }
+
+  const projectionRef = db.collection('flash_sales').doc(id);
+  const campagneRef = db.collection('flash_sale_campaigns').doc(id);
 
   return db.runTransaction(async (transaction) => {
-    const activesSnap = await transaction.get(requeteActives);
     const projectionSnap = await transaction.get(projectionRef);
+    const campagneSnap = await transaction.get(campagneRef);
     const instant = instantChoisi(maintenantMs);
-
-    const payable = activesSnap.docs.some((docSnap) => (
-      campagneEstPayable(docSnap.data(), instant)
-    ));
-
-    if (payable) {
-      throw erreur(
-        409,
-        'PROJECTION_PROTEGEE',
-        'Une campagne flash payable est encore en cours. Sa projection ne peut pas être supprimée.'
-      );
-    }
 
     if (!projectionSnap.exists) {
       return { supprimee: false };
+    }
+
+    const campagne = campagneSnap.exists ? campagneSnap.data() : null;
+    if (
+      campagne
+      && campagne.status === STATUT_ACTIVE
+      && campagne.published === true
+      && !campagneExpiree(campagne, instant)
+    ) {
+      throw erreur(
+        409,
+        'PROJECTION_PROTEGEE',
+        'Cette campagne flash est encore en cours. Sa projection ne peut pas être supprimée.'
+      );
     }
 
     transaction.delete(projectionRef);
