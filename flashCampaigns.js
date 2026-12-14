@@ -665,9 +665,225 @@ function identiteReservation(reservation, { uid, commandeId, attemptId }) {
   );
 }
 
+function identifiantsEgaux(gauche, droite) {
+  if (gauche.length !== droite.length) return false;
+  const a = [...gauche].sort();
+  const b = [...droite].sort();
+  return a.every((valeur, index) => valeur === b[index]);
+}
+
+function identifiantsDeTentative(previousAttempt) {
+  if (!previousAttempt) return null;
+  if (Array.isArray(previousAttempt.flashCampaignIds) && previousAttempt.flashCampaignIds.length > 0) {
+    const identifiants = [];
+    for (const id of previousAttempt.flashCampaignIds) {
+      if (typeof id !== 'string' || id.trim() === '') {
+        throw erreur(
+          409,
+          'RESERVATION_FLASH_DISCORDANTE',
+          'La liste des campagnes de la tentative est invalide.'
+        );
+      }
+      identifiants.push(id.trim());
+    }
+    return identifiants;
+  }
+  if (previousAttempt.flashCampaignId) {
+    return [String(previousAttempt.flashCampaignId)];
+  }
+  return null;
+}
+
+function campagneDejaLue(campagnesParId, campaignId) {
+  if (!campagnesParId || typeof campagnesParId !== 'object' || Array.isArray(campagnesParId)) {
+    return null;
+  }
+  if (!Object.prototype.hasOwnProperty.call(campagnesParId, campaignId)) {
+    return null;
+  }
+  return campagnesParId[campaignId];
+}
+
+function echecPreparation(error) {
+  const status = error && error.status;
+  const code = error && error.code;
+  if (
+    Number.isInteger(status)
+    && status >= 400
+    && status < 500
+    && typeof code === 'string'
+    && code.trim() !== ''
+  ) {
+    return echecReservation(status, code, error.message);
+  }
+  throw error;
+}
+
+function preparerReservationGroupes({
+  flash,
+  campagnesParId,
+  nouvelleReservationExiste,
+  ancienneReservation,
+  annulationConfirmee,
+  paymentIntentAnnuleId,
+  previousAttempt,
+  uid,
+  commandeId,
+  maintenantMs,
+}) {
+  let groupesNouveaux;
+  try {
+    groupesNouveaux = normaliserGroupesReservation(flash);
+  } catch (error) {
+    return echecPreparation(error);
+  }
+
+  const campagnesMaj = new Map();
+  let liberer = false;
+  let idsTentative;
+  try {
+    idsTentative = identifiantsDeTentative(previousAttempt);
+  } catch (error) {
+    return echecPreparation(error);
+  }
+
+  if (idsTentative) {
+    if (!ancienneReservation) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_ABSENTE',
+        'La réservation flash précédente est introuvable.'
+      );
+    }
+    if (
+      String(ancienneReservation.uid || '') !== uid
+      || String(ancienneReservation.commandeId || '') !== commandeId
+      || String(ancienneReservation.attemptId || '') !== String(previousAttempt.attemptId || '')
+    ) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_DISCORDANTE',
+        'La réservation flash précédente ne correspond pas à cette commande.'
+      );
+    }
+    let groupesAnciens;
+    try {
+      groupesAnciens = normaliserGroupesReservation(ancienneReservation);
+    } catch (error) {
+      return echecPreparation(error);
+    }
+    if (!identifiantsEgaux(idsTentative, groupesAnciens.map((groupe) => groupe.campaignId))) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_DISCORDANTE',
+        'La réservation flash précédente ne correspond pas à cette commande.'
+      );
+    }
+    if (ancienneReservation.status === RESERVATION_CONSOMMEE) {
+      return echecReservation(
+        409,
+        'RESERVATION_DEJA_CONSOMMEE',
+        'La réservation flash précédente est déjà consommée.'
+      );
+    }
+    if (ancienneReservation.status === RESERVATION_RESERVEE) {
+      if (!annulationConfirmee) {
+        return echecReservation(
+          409,
+          'ANCIENNE_RESERVATION_A_VERIFIER',
+          'L’ancienne réservation ne peut pas être libérée sans annulation Stripe confirmée.'
+        );
+      }
+      if (
+        ancienneReservation.paymentIntentId
+        && String(ancienneReservation.paymentIntentId) !== String(paymentIntentAnnuleId || '')
+      ) {
+        return echecReservation(
+          409,
+          'RESERVATION_FLASH_DISCORDANTE',
+          'Le paiement annulé ne correspond pas à l’ancienne réservation.'
+        );
+      }
+      try {
+        for (const groupe of groupesAnciens) {
+          const campagne = campagneDejaLue(campagnesParId, groupe.campaignId);
+          if (!campagne || String(campagne.campaignId || '') !== groupe.campaignId) {
+            return echecReservation(
+              409,
+              'CAMPAGNE_NON_PAYABLE',
+              'La campagne de l’ancienne réservation est introuvable.'
+            );
+          }
+          const base = campagnesMaj.get(groupe.campaignId) || campagne.produitsDetail;
+          campagnesMaj.set(
+            groupe.campaignId,
+            modifierCompteurs(base, groupe.lignes, 'liberer')
+          );
+        }
+        liberer = true;
+      } catch (error) {
+        return echecPreparation(error);
+      }
+    } else if (ancienneReservation.status !== RESERVATION_LIBEREE) {
+      return echecReservation(
+        409,
+        'RESERVATION_FLASH_DISCORDANTE',
+        'L’ancienne réservation flash est dans un état inconnu.'
+      );
+    }
+  }
+
+  if (nouvelleReservationExiste) {
+    return echecReservation(
+      409,
+      'RESERVATION_DEJA_EXISTANTE',
+      'Une réservation existe déjà pour cette tentative.'
+    );
+  }
+
+  try {
+    for (const groupe of groupesNouveaux) {
+      const campagne = campagneDejaLue(campagnesParId, groupe.campaignId);
+      try {
+        verifierCampagnePayable(campagne, maintenantMs);
+      } catch (error) {
+        return echecPreparation(error);
+      }
+      if (!campagne || String(campagne.campaignId) !== String(groupe.campaignId)) {
+        return echecReservation(409, 'CAMPAGNE_NON_PAYABLE', 'La campagne flash ne correspond pas au calcul.');
+      }
+      const base = campagnesMaj.get(groupe.campaignId) || campagne.produitsDetail;
+      for (const ligne of groupe.lignes) {
+        const ligneCampagne = trouverLigneCampagne(base, ligne.productId, ligne.contenance);
+        if (!ligneCampagne || centimesPrixFlash(ligneCampagne) !== ligne.prixFlashCents) {
+          return echecReservation(
+            409,
+            'PRIX_FLASH_MODIFIE',
+            'Le prix flash a changé. Veuillez réessayer.'
+          );
+        }
+      }
+      campagnesMaj.set(groupe.campaignId, modifierCompteurs(base, groupe.lignes, 'reserver'));
+    }
+  } catch (error) {
+    return echecPreparation(error);
+  }
+
+  return {
+    ok: true,
+    campagnes: [...campagnesMaj.entries()].map(([campaignId, produitsDetail]) => ({
+      campaignId,
+      produitsDetail,
+    })),
+    liberer,
+    creer: true,
+  };
+}
+
 function preparerReservationFlash({
   flash,
   campagneNouvelle,
+  campagnesParId,
   nouvelleReservationExiste,
   ancienneReservation,
   campagneAncienne,
@@ -678,6 +894,21 @@ function preparerReservationFlash({
   commandeId,
   maintenantMs,
 }) {
+  if (flash && Object.prototype.hasOwnProperty.call(flash, 'groupes')) {
+    return preparerReservationGroupes({
+      flash,
+      campagnesParId,
+      nouvelleReservationExiste,
+      ancienneReservation,
+      annulationConfirmee,
+      paymentIntentAnnuleId,
+      previousAttempt,
+      uid,
+      commandeId,
+      maintenantMs,
+    });
+  }
+
   const campagnesMaj = new Map();
   let liberer = false;
 
@@ -813,6 +1044,181 @@ function reservationCompatibleAvecPaiement(reservation, attendu) {
   return empreinteLignes(reservation.lignes) === empreinteLignes(attendu.lignes);
 }
 
+function identifiantCampagneReservation(valeur) {
+  if (typeof valeur !== 'string') return '';
+  return valeur.trim();
+}
+
+function normaliserLigneReservation(ligne) {
+  if (!ligne || typeof ligne !== 'object' || Array.isArray(ligne)) {
+    throw erreur(409, 'RESERVATION_LIGNE_ILLISIBLE', 'Ligne de réservation flash illisible.');
+  }
+  const productId = String(ligne.productId ?? '').trim();
+  const contenance = typeof ligne.contenance === 'string' ? ligne.contenance.trim() : '';
+  if (!productId || !contenance) {
+    throw erreur(409, 'RESERVATION_LIGNE_ILLISIBLE', 'Ligne de réservation flash incomplète.');
+  }
+  if (!Number.isSafeInteger(ligne.quantite) || ligne.quantite < 1) {
+    throw erreur(409, 'RESERVATION_LIGNE_ILLISIBLE', 'Quantité de réservation flash illisible.');
+  }
+  if (!Number.isSafeInteger(ligne.prixFlashCents) || ligne.prixFlashCents <= 0) {
+    throw erreur(409, 'RESERVATION_LIGNE_ILLISIBLE', 'Prix flash de la réservation illisible.');
+  }
+  return {
+    productId,
+    contenance,
+    quantite: ligne.quantite,
+    prixFlashCents: ligne.prixFlashCents,
+  };
+}
+
+function normaliserLignesReservation(lignes) {
+  if (!Array.isArray(lignes) || lignes.length === 0) {
+    throw erreur(409, 'RESERVATION_LIGNE_ILLISIBLE', 'La réservation flash ne contient aucune ligne.');
+  }
+  const vues = new Set();
+  return lignes.map((ligne) => {
+    const propre = normaliserLigneReservation(ligne);
+    const cle = `${propre.productId}::${propre.contenance}`;
+    if (vues.has(cle)) {
+      throw erreur(
+        409,
+        'RESERVATION_LIGNE_DUPLIQUEE',
+        'La même combinaison produit et contenance est répétée dans un groupe.'
+      );
+    }
+    vues.add(cle);
+    return propre;
+  });
+}
+
+function groupeReservation(campaignId, lignes) {
+  const id = identifiantCampagneReservation(campaignId);
+  if (!id) {
+    throw erreur(409, 'RESERVATION_CAMPAGNE_ABSENTE', 'Identifiant de campagne absent dans la réservation.');
+  }
+  return {
+    campaignId: id,
+    lignes: normaliserLignesReservation(lignes),
+  };
+}
+
+function empreinteLignesGroupe(campaignId, lignes) {
+  return JSON.stringify(
+    lignes
+      .map((ligne) => ({
+        campaignId,
+        productId: ligne.productId,
+        contenance: ligne.contenance,
+        quantite: ligne.quantite,
+        prixFlashCents: ligne.prixFlashCents,
+      }))
+      .sort((a, b) => (
+        `${a.productId}\u0000${a.contenance}`.localeCompare(`${b.productId}\u0000${b.contenance}`)
+      ))
+  );
+}
+
+function normaliserGroupesReservation(reservation) {
+  if (!reservation || typeof reservation !== 'object' || Array.isArray(reservation)) {
+    throw erreur(409, 'RESERVATION_FLASH_ILLISIBLE', 'Réservation flash illisible.');
+  }
+
+  const groupesPresents = Object.prototype.hasOwnProperty.call(reservation, 'groupes');
+  if (!groupesPresents) {
+    return [groupeReservation(reservation.campaignId, reservation.lignes)];
+  }
+
+  if (!Array.isArray(reservation.groupes) || reservation.groupes.length === 0) {
+    throw erreur(409, 'RESERVATION_FLASH_ILLISIBLE', 'La liste des groupes de la réservation est illisible.');
+  }
+
+  const groupes = [];
+  const identifiants = new Set();
+  for (const groupe of reservation.groupes) {
+    if (!groupe || typeof groupe !== 'object' || Array.isArray(groupe)) {
+      throw erreur(409, 'RESERVATION_FLASH_ILLISIBLE', 'Groupe de réservation flash illisible.');
+    }
+    const normalise = groupeReservation(groupe.campaignId, groupe.lignes);
+    if (identifiants.has(normalise.campaignId)) {
+      throw erreur(
+        409,
+        'RESERVATION_GROUPE_DUPLIQUE',
+        'La même campagne est répétée dans la réservation.'
+      );
+    }
+    identifiants.add(normalise.campaignId);
+    groupes.push(normalise);
+  }
+
+  const racinePresente = Object.prototype.hasOwnProperty.call(reservation, 'campaignId');
+  const lignesPresentes = Object.prototype.hasOwnProperty.call(reservation, 'lignes');
+  if (groupes.length > 1 && (racinePresente || lignesPresentes)) {
+    throw erreur(
+      409,
+      'RESERVATION_FORMAT_INCOHERENT',
+      'Une réservation à plusieurs campagnes ne peut pas reprendre l’ancien champ unique.'
+    );
+  }
+  if (groupes.length === 1 && racinePresente !== lignesPresentes) {
+    throw erreur(
+      409,
+      'RESERVATION_FORMAT_INCOHERENT',
+      'Les champs campaignId et lignes doivent être présents ensemble ou absents ensemble.'
+    );
+  }
+  if (groupes.length === 1 && racinePresente && lignesPresentes) {
+    if (identifiantCampagneReservation(reservation.campaignId) !== groupes[0].campaignId) {
+      throw erreur(
+        409,
+        'RESERVATION_FORMAT_INCOHERENT',
+        'L’ancien identifiant de campagne ne correspond pas au groupe.'
+      );
+    }
+    const lignesAnciennes = normaliserLignesReservation(reservation.lignes);
+    if (empreinteLignesGroupe(groupes[0].campaignId, lignesAnciennes)
+      !== empreinteLignesGroupe(groupes[0].campaignId, groupes[0].lignes)) {
+      throw erreur(
+        409,
+        'RESERVATION_FORMAT_INCOHERENT',
+        'Les anciennes lignes ne correspondent pas au groupe.'
+      );
+    }
+  }
+
+  return groupes;
+}
+
+function empreinteGroupes(groupes) {
+  const normalises = normaliserGroupesReservation({ groupes });
+  return JSON.stringify(
+    normalises
+      .map((groupe) => ({
+        campaignId: groupe.campaignId,
+        lignes: JSON.parse(empreinteLignesGroupe(groupe.campaignId, groupe.lignes)),
+      }))
+      .sort((a, b) => a.campaignId.localeCompare(b.campaignId))
+  );
+}
+
+function reservationCompatibleAvecGroupes(reservation, attendu) {
+  if (!reservation || reservation.status !== RESERVATION_RESERVEE) return false;
+  if (!identiteReservation(reservation, attendu)) return false;
+  if (reservation.montantCents !== attendu.montantCents) return false;
+  if (
+    reservation.paymentIntentId
+    && String(reservation.paymentIntentId) !== String(attendu.paymentIntentId || '')
+  ) {
+    return false;
+  }
+  try {
+    return empreinteGroupes(normaliserGroupesReservation(reservation))
+      === empreinteGroupes(normaliserGroupesReservation(attendu));
+  } catch (error) {
+    return false;
+  }
+}
+
 function identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId) {
   const identifiant = String(reservation?.campaignId || '');
   return Boolean(
@@ -824,9 +1230,109 @@ function identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu
   );
 }
 
+function erreurMetierFlash(error) {
+  const status = error && error.status;
+  const code = error && error.code;
+  return Number.isInteger(status)
+    && status >= 400
+    && status < 500
+    && typeof code === 'string'
+    && code.trim() !== '';
+}
+
+function refuserOuPropager(error) {
+  if (!erreurMetierFlash(error)) throw error;
+  return { action: 'refuser', reason: error.code };
+}
+
+function campagneFournie(campaignId, campagne, campagnesParId) {
+  const lue = campagneDejaLue(campagnesParId, campaignId);
+  if (lue && String(lue.campaignId || '') === campaignId) return lue;
+  if (campagne && String(campagne.campaignId || '') === campaignId) return campagne;
+  return null;
+}
+
+function planifierMouvementCompteurs({
+  reservation,
+  campagne,
+  campagnesParId,
+  campaignIdAttendu,
+  documentCampaignId,
+  mode,
+}) {
+  const action = mode === 'consommer' ? 'consommer' : 'liberer';
+  if (!Object.prototype.hasOwnProperty.call(reservation, 'groupes')) {
+    if (!identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId)) {
+      return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
+    }
+    try {
+      return {
+        action,
+        produitsDetail: modifierCompteurs(campagne.produitsDetail, reservation.lignes, mode),
+      };
+    } catch (error) {
+      return refuserOuPropager(error);
+    }
+  }
+
+  let groupes;
+  try {
+    groupes = normaliserGroupesReservation(reservation);
+  } catch (error) {
+    return refuserOuPropager(error);
+  }
+
+  const documents = [];
+  const vus = new Set();
+  for (const groupe of groupes) {
+    if (vus.has(groupe.campaignId)) {
+      return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
+    }
+    vus.add(groupe.campaignId);
+    const document = campagneFournie(groupe.campaignId, campagne, campagnesParId);
+    if (!document) {
+      return { action: 'refuser', reason: 'Campagne flash introuvable.' };
+    }
+    if (groupes.length === 1) {
+      const attendu = campaignIdAttendu == null || campaignIdAttendu === ''
+        ? groupe.campaignId
+        : String(campaignIdAttendu);
+      const documentId = documentCampaignId == null || documentCampaignId === ''
+        ? groupe.campaignId
+        : String(documentCampaignId);
+      if (attendu !== groupe.campaignId || documentId !== groupe.campaignId) {
+        return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
+      }
+    }
+    documents.push(document);
+  }
+
+  const campagnes = [];
+  try {
+    for (let index = 0; index < groupes.length; index += 1) {
+      campagnes.push({
+        campaignId: groupes[index].campaignId,
+        produitsDetail: modifierCompteurs(
+          documents[index].produitsDetail,
+          groupes[index].lignes,
+          mode
+        ),
+      });
+    }
+  } catch (error) {
+    return refuserOuPropager(error);
+  }
+
+  if (campagnes.length === 1) {
+    return { action, produitsDetail: campagnes[0].produitsDetail, campagnes };
+  }
+  return { action, campagnes };
+}
+
 function deciderConsommationFlash({
   reservation,
   campagne,
+  campagnesParId,
   uid,
   commandeId,
   attemptId,
@@ -866,22 +1372,20 @@ function deciderConsommationFlash({
   if (reservation.status !== RESERVATION_RESERVEE) {
     return { action: 'refuser', reason: 'Réservation flash dans un état terminal' };
   }
-  if (!identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId)) {
-    return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
-  }
-  try {
-    return {
-      action: 'consommer',
-      produitsDetail: modifierCompteurs(campagne.produitsDetail, reservation.lignes, 'consommer'),
-    };
-  } catch (error) {
-    return { action: 'refuser', reason: error.code || 'QUOTA_INVALIDE' };
-  }
+  return planifierMouvementCompteurs({
+    reservation,
+    campagne,
+    campagnesParId,
+    campaignIdAttendu,
+    documentCampaignId,
+    mode: 'consommer',
+  });
 }
 
 function deciderLiberationFlash({
   reservation,
   campagne,
+  campagnesParId,
   uid,
   commandeId,
   attemptId,
@@ -928,17 +1432,14 @@ function deciderLiberationFlash({
   if (reservation.status !== RESERVATION_RESERVEE) {
     return { action: 'refuser', reason: 'Réservation flash dans un état terminal' };
   }
-  if (!identifiantsCampagneIdentiques(reservation, campagne, campaignIdAttendu, documentCampaignId)) {
-    return { action: 'refuser', reason: 'Identifiants de campagne incohérents' };
-  }
-  try {
-    return {
-      action: 'liberer',
-      produitsDetail: modifierCompteurs(campagne.produitsDetail, reservation.lignes, 'liberer'),
-    };
-  } catch (error) {
-    return { action: 'refuser', reason: error.code || 'QUOTA_INVALIDE' };
-  }
+  return planifierMouvementCompteurs({
+    reservation,
+    campagne,
+    campagnesParId,
+    campaignIdAttendu,
+    documentCampaignId,
+    mode: 'liberer',
+  });
 }
 
 module.exports = {
@@ -963,6 +1464,9 @@ module.exports = {
   trouverLigneCampagne,
   preparerReservationFlash,
   reservationCompatibleAvecPaiement,
+  normaliserGroupesReservation,
+  empreinteGroupes,
+  reservationCompatibleAvecGroupes,
   deciderConsommationFlash,
   deciderLiberationFlash,
 };
