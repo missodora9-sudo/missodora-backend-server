@@ -21,7 +21,12 @@ const {
   normaliserGroupesReservation,
   empreinteGroupes,
   reservationCompatibleAvecGroupes,
+  reservationCompatibleAvecPaiement,
   preparerReservationFlash,
+  articleRevendiqueFlash,
+  centimesPrixFlash,
+  verifierCampagnePayable,
+  trouverLigneCampagne,
 } = require('./flashCampaigns.js');
 const { prixParContenance } = require('./data/prixParContenance.cjs');
 
@@ -53,7 +58,18 @@ function creerFausseBase(documentsInitiaux = {}) {
   }
 
   function reference(collection, id) {
-    return { path: `${collection}/${id}`, id, collection };
+    const ref = { path: `${collection}/${id}`, id, collection };
+    ref.get = async () => {
+      const valeur = docs.get(ref.path);
+      return {
+        exists: valeur !== undefined,
+        id,
+        data() {
+          return valeur === undefined ? undefined : cloner(valeur);
+        },
+      };
+    };
+    return ref;
   }
 
   function documentsDe(collection) {
@@ -4460,4 +4476,299 @@ test('la finalisation refuse une réservation multi-campagnes incohérente sans 
   assert.equal(course.lireChemin('flash_sale_reservations/attempt-1').paymentIntentId, 'pi_1');
   assert.equal(course.lireChemin('flash_sale_reservations/attempt-1').status, 'reserved');
   assert.equal(course.lireConflits() >= 1, true);
+});
+
+function chargerRecalculMontant() {
+  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const debut = source.indexOf('function erreurMontant');
+  const fin = source.indexOf('function refusFlashTransaction');
+  assert.ok(debut > 0 && fin > debut);
+  return new Function(
+    'db',
+    'PRODUCT_BY_ID',
+    'prixParContenance',
+    'articleRevendiqueFlash',
+    'verifierCampagnePayable',
+    'trouverLigneCampagne',
+    'centimesPrixFlash',
+    `${source.slice(debut, fin)}\nreturn recalculerMontantCommande;`
+  );
+}
+
+const produitsRecalcul = new Map([
+  ['101', { nom: 'DUBAI OUD ROYAL' }],
+  ['102', { nom: 'MIDNIGHT OUD NOIR' }],
+  ['1002', { nom: 'YARA PINK MINI' }],
+]);
+
+function recalculerSur(base, commande) {
+  const recalculer = chargerRecalculMontant()(
+    base.db,
+    produitsRecalcul,
+    prixParContenance,
+    articleRevendiqueFlash,
+    verifierCampagnePayable,
+    trouverLigneCampagne,
+    centimesPrixFlash
+  );
+  return recalculer(commande);
+}
+
+function poserCampagneOuverte(base, campaignId, ligne) {
+  base.poser(`flash_sale_campaigns/${campaignId}`, {
+    ...campagnePayable(campaignId, ligne),
+    endTimestamp: Date.now() + 3_600_000,
+  });
+}
+
+function articleFlash(productId, contenance, campaignId, prixFlash) {
+  return {
+    productId,
+    contenance,
+    quantite: 1,
+    estVenteFlash: true,
+    campaignId,
+    prixFlash,
+  };
+}
+
+async function reserverMontantCalcule(base, flash, montantCents) {
+  return base.db.runTransaction(async (transaction) => {
+    const lecture = await reservationFlashTransaction.lireReservationFlash({
+      transaction,
+      db: base.db,
+      recalcul: { flash, montantCents },
+      previousAttempt: null,
+      attemptId: 'attempt-1',
+      annulationConfirmee: false,
+      paymentIntentAnnuleId: null,
+      uid: 'client-1',
+      commandeId: 'cmd-1',
+      maintenantMs: Date.now(),
+    });
+    if (!lecture.ok) return lecture;
+    reservationFlashTransaction.ecrireReservationFlash({
+      transaction,
+      db: base.db,
+      planLecture: lecture,
+      maintenant: new Date(),
+      paymentIntentAnnuleId: null,
+      uid: 'client-1',
+      commandeId: 'cmd-1',
+      attemptId: 'attempt-1',
+      montantCents,
+    });
+    return lecture;
+  });
+}
+
+async function finaliserMontant(base, montantCents) {
+  return base.db.runTransaction((transaction) => traiterFinalisationPaiement({
+    transaction,
+    db: base.db,
+    commandeRef: base.db.collection('commandes').doc('cmd-1'),
+    attemptId: 'attempt-1',
+    paymentIntent: { id: 'pi_1' },
+    uid: 'client-1',
+    codePromoNormalise: '',
+    montantCents,
+    detailFacturation: [],
+    reductionPromo: 0,
+  }));
+}
+
+test('la reprise d’un paiement reconnaît une réservation à plusieurs groupes', () => {
+  const identite = {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-1',
+    currency: 'eur',
+    status: 'reserved',
+    montantCents: 16800,
+    paymentIntentId: 'pi_1',
+  };
+  const lignesA = [ligneVendue('101', '50ml', 7900)];
+  const lignesB = [ligneVendue('102', '50ml', 8900)];
+  const historique = {
+    ...identite,
+    campaignId: 'campagne-a',
+    lignes: lignesA,
+  };
+  assert.equal(reservationCompatibleAvecPaiement(historique, {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-1',
+    montantCents: 16800,
+    paymentIntentId: 'pi_1',
+    campaignId: 'campagne-a',
+    lignes: lignesA,
+  }), true);
+  assert.equal(reservationCompatibleAvecPaiement(historique, {
+    ...historique,
+    campaignId: 'campagne-b',
+  }), false);
+
+  const reservation = {
+    ...identite,
+    groupes: [
+      { campaignId: 'campagne-b', lignes: lignesB },
+      { campaignId: 'campagne-a', lignes: lignesA },
+    ],
+  };
+  assert.equal(reservationCompatibleAvecPaiement(reservation, {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-1',
+    montantCents: 16800,
+    paymentIntentId: 'pi_1',
+    groupes: [
+      { campaignId: 'campagne-a', lignes: lignesA },
+      { campaignId: 'campagne-b', lignes: lignesB },
+    ],
+  }), true);
+  assert.equal(reservationCompatibleAvecPaiement({
+    ...reservation,
+    status: 'consumed',
+  }, {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-1',
+    montantCents: 16800,
+    paymentIntentId: 'pi_1',
+    groupes: reservation.groupes,
+  }), false);
+});
+
+test('le mode test isolé réserve deux campagnes sur un seul paiement', async () => {
+  const precedent = process.env.MISSODORA_ENV;
+  const ligneA = ligneCompteur('101', '50ml', 79, 5, 0, 0);
+  const ligneB = ligneCompteur('102', '50ml', 89, 5, 0, 0);
+  const commande = {
+    articles: [
+      { productId: '1002', contenance: '50ml', quantite: 1, estVenteFlash: false },
+      articleFlash('101', '50ml', 'campagne-a', 79),
+      articleFlash('102', '50ml', 'campagne-b', 89),
+    ],
+  };
+
+  try {
+    process.env.MISSODORA_ENV = 'production';
+    const refuse = creerFausseBase();
+    poserCampagneOuverte(refuse, 'campagne-a', ligneA);
+    poserCampagneOuverte(refuse, 'campagne-b', ligneB);
+    await assert.rejects(
+      () => recalculerSur(refuse, commande),
+      (error) => error.code === 'CAMPAGNES_FLASH_MULTIPLES' && error.status === 409
+    );
+    quotasInchanges(refuse, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
+
+    process.env.MISSODORA_ENV = 'test';
+    const unique = creerFausseBase();
+    poserCampagneOuverte(unique, 'campagne-a', ligneA);
+    const resultatUnique = await recalculerSur(unique, {
+      articles: [articleFlash('101', '50ml', 'campagne-a', 79)],
+    });
+    assert.equal(resultatUnique.flash.campaignId, 'campagne-a');
+    assert.equal(Object.prototype.hasOwnProperty.call(resultatUnique.flash, 'groupes'), false);
+    assert.equal(resultatUnique.flash.lignes[0].prixFlashCents, 7900);
+
+    const normal = creerFausseBase();
+    const resultatNormal = await recalculerSur(normal, {
+      articles: [{ productId: '1002', contenance: '50ml', quantite: 1 }],
+    });
+    assert.equal(resultatNormal.flash, null);
+    assert.equal(resultatNormal.montantCents, 300);
+
+    const base = creerFausseBase();
+    poserCampagneOuverte(base, 'campagne-a', ligneA);
+    poserCampagneOuverte(base, 'campagne-b', ligneB);
+    const recalcul = await recalculerSur(base, commande);
+    assert.equal(Object.prototype.hasOwnProperty.call(recalcul.flash, 'campaignId'), false);
+    assert.deepEqual(recalcul.flash.groupes.map((groupe) => groupe.campaignId), ['campagne-a', 'campagne-b']);
+    assert.deepEqual(recalcul.flash.groupes[0].lignes, [ligneVendue('101', '50ml', 7900)]);
+    assert.deepEqual(recalcul.flash.groupes[1].lignes, [ligneVendue('102', '50ml', 8900)]);
+    assert.equal(recalcul.montantCents, 17100);
+    assert.equal(recalcul.detail.filter((ligne) => ligne.source === 'flash').length, 2);
+    assert.equal(recalcul.detail.filter((ligne) => ligne.source === 'normal').length, 1);
+
+    const lecture = await reserverMontantCalcule(base, recalcul.flash, recalcul.montantCents);
+    assert.equal(lecture.ok, true);
+    assert.deepEqual(lecture.champsTentative.flashCampaignIds, ['campagne-a', 'campagne-b']);
+    assert.equal(lecture.champsTentative.flashCampaignId, undefined);
+    const reservation = base.lireChemin('flash_sale_reservations/attempt-1');
+    assert.equal(reservation.paymentIntentId, null);
+    assert.equal(reservation.montantCents, 17100);
+    assert.equal(reservation.campaignId, undefined);
+    quotasInchanges(base, [['campagne-a', 1, 0], ['campagne-b', 1, 0]]);
+    operationsSansLectureApresEcriture(base.historique.at(-1));
+
+    poserTentativeCreation(base, {
+      flashCampaignIds: lecture.champsTentative.flashCampaignIds,
+      amountCents: recalcul.montantCents,
+    });
+    const finalisation = await finaliserMontant(base, recalcul.montantCents);
+    assert.equal(finalisation.ok, true);
+    assert.equal(base.lireChemin('flash_sale_reservations/attempt-1').paymentIntentId, 'pi_1');
+    assert.equal(base.lireChemin('commandes/cmd-1').stripePaymentIntentId, 'pi_1');
+    quotasInchanges(base, [['campagne-a', 1, 0], ['campagne-b', 1, 0]]);
+    operationsSansLectureApresEcriture(base.historique.at(-1));
+
+    await recevoirSucces(base, { montant: recalcul.montantCents });
+    await recevoirSucces(base, { montant: recalcul.montantCents });
+    assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 0);
+    assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteConsommee, 1);
+    assert.equal(base.lireChemin('flash_sale_campaigns/campagne-b').produitsDetail[0].quantiteReservee, 0);
+    assert.equal(base.lireChemin('flash_sale_campaigns/campagne-b').produitsDetail[0].quantiteConsommee, 1);
+    assert.equal(base.lireChemin('flash_sale_reservations/attempt-1').status, 'consumed');
+    assert.equal(base.lireChemin('commandes/cmd-1').statut, 'payée');
+    assert.equal(base.lireChemin('stripe_webhook_events/evt-1').status, 'processed');
+    operationsSansLectureApresEcriture(base.historique.at(-1));
+
+    const annulation = creerFausseBase();
+    poserCampagneOuverte(annulation, 'campagne-a', ligneA);
+    poserCampagneOuverte(annulation, 'campagne-b', ligneB);
+    const lectureAnnulation = await reserverMontantCalcule(
+      annulation,
+      recalcul.flash,
+      recalcul.montantCents
+    );
+    assert.equal(lectureAnnulation.ok, true);
+    poserTentativeCreation(annulation, {
+      flashCampaignIds: ['campagne-a', 'campagne-b'],
+      amountCents: recalcul.montantCents,
+    });
+    await finaliserMontant(annulation, recalcul.montantCents);
+    await recevoirAnnulation(annulation, { montant: recalcul.montantCents });
+    await recevoirAnnulation(annulation, { montant: recalcul.montantCents });
+    quotasInchanges(annulation, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
+    assert.equal(annulation.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+    operationsSansLectureApresEcriture(annulation.historique.at(-1));
+
+    const echec = creerFausseBase();
+    poserCampagneOuverte(echec, 'campagne-a', ligneA);
+    poserCampagneOuverte(echec, 'campagne-b', ligneB);
+    const lectureEchec = await reserverMontantCalcule(echec, recalcul.flash, recalcul.montantCents);
+    assert.equal(lectureEchec.ok, true);
+    poserTentativeCreation(echec, {
+      flashCampaignIds: ['campagne-a', 'campagne-b'],
+      amountCents: recalcul.montantCents,
+    });
+    await recevoirEchecCreation(echec, {});
+    quotasInchanges(echec, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
+    assert.equal(echec.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+    assert.equal(echec.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'refused');
+    operationsSansLectureApresEcriture(echec.historique.at(-1));
+
+    const incoherente = creerFausseBase();
+    poserCampagneOuverte(incoherente, 'campagne-a', ligneA);
+    poserCampagneOuverte(incoherente, 'campagne-b', ligneCompteur('102', '30ml', 49, 5, 0, 0));
+    await assert.rejects(
+      () => recalculerSur(incoherente, commande),
+      (error) => error.code === 'LIGNE_FLASH_ABSENTE'
+    );
+    quotasInchanges(incoherente, [['campagne-a', 0, 0], ['campagne-b', 0, 0]]);
+  } finally {
+    if (precedent === undefined) delete process.env.MISSODORA_ENV;
+    else process.env.MISSODORA_ENV = precedent;
+  }
 });

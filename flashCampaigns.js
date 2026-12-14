@@ -1032,6 +1032,12 @@ function preparerReservationFlash({
 
 function reservationCompatibleAvecPaiement(reservation, attendu) {
   if (!reservation || reservation.status !== RESERVATION_RESERVEE) return false;
+  const groupesEnregistres = Object.prototype.hasOwnProperty.call(reservation, 'groupes');
+  const groupesAttendus = Boolean(attendu)
+    && Object.prototype.hasOwnProperty.call(attendu, 'groupes');
+  if (groupesEnregistres || groupesAttendus) {
+    return reservationCompatibleAvecGroupes(reservation, attendu);
+  }
   if (!identiteReservation(reservation, attendu)) return false;
   if (String(reservation.campaignId || '') !== String(attendu.campaignId || '')) return false;
   if (reservation.montantCents !== attendu.montantCents) return false;
