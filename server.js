@@ -866,6 +866,7 @@ async function lirePlanConsommationFlashSucces({
       reason: motifFlash || 'Montant de l’événement différent du PaymentIntent',
     };
   }
+  const maintenantMs = Date.now();
   const decision = deciderConsommationFlash({
     reservation,
     campagne,
@@ -879,6 +880,7 @@ async function lirePlanConsommationFlashSucces({
     identiteVerifiee: true,
     campaignIdAttendu: tentative.flashCampaignId,
     documentCampaignId,
+    maintenantMs,
   });
   if (decision.action === 'refuser') {
     return { ok: false, reason: decision.reason };
@@ -896,6 +898,15 @@ async function lirePlanConsommationFlashSucces({
   if (decision.action === 'consommer' && !aGroupes && (!documentCampaignId || !decision.produitsDetail)) {
     return { ok: false, reason: 'Plan de consommation flash incomplet.' };
   }
+  const projections = decision.action === 'consommer'
+    ? await lireProjectionsMouvement(
+      transaction,
+      db,
+      entreesProjectionFlash(decision, aGroupes, documentCampaignId, campagne, campagnesParId),
+      maintenantMs,
+      'consommer'
+    )
+    : {};
   return {
     ok: true,
     decision,
@@ -903,7 +914,74 @@ async function lirePlanConsommationFlashSucces({
     reservation,
     aGroupes,
     documentCampaignId,
+    projections,
   };
+}
+
+function majQuotaFlash(produitsDetail, suivi, updatedAt) {
+  const maj = { produitsDetail, updatedAt };
+  if (!suivi || typeof suivi !== 'object' || Array.isArray(suivi)) return maj;
+  if (suivi.saleClosedAt != null) maj.saleClosedAt = suivi.saleClosedAt;
+  if (suivi.saleCloseReason === 'quota' || suivi.saleCloseReason === 'expired') {
+    maj.saleCloseReason = suivi.saleCloseReason;
+  }
+  if (suivi.saleReopenedAt != null) maj.saleReopenedAt = suivi.saleReopenedAt;
+  if (suivi.leverMasquage === true) {
+    maj.hiddenAt = FieldValue.delete();
+    maj.hiddenBy = FieldValue.delete();
+  }
+  return maj;
+}
+
+function entreesProjectionFlash(decision, aGroupes, documentCampaignId, campagne, campagnesParId) {
+  if (aGroupes) {
+    return (decision.campagnes || []).map((entree) => ({
+      campaignId: entree.campaignId,
+      produitsDetail: entree.produitsDetail,
+      suivi: entree.suivi || null,
+      campagne: campagnesParId ? campagnesParId[entree.campaignId] : null,
+    }));
+  }
+  return [{
+    campaignId: documentCampaignId,
+    produitsDetail: decision.produitsDetail,
+    suivi: decision.suivi || null,
+    campagne,
+  }];
+}
+
+async function lireProjectionsMouvement(transaction, db, entrees, maintenantMs, mode) {
+  const projections = {};
+  for (const entree of entrees) {
+    const id = typeof entree.campaignId === 'string' ? entree.campaignId.trim() : '';
+    if (!id || id === 'active_sale' || Object.prototype.hasOwnProperty.call(projections, id)) {
+      continue;
+    }
+    const snap = await transaction.get(db.collection('flash_sales').doc(id));
+    const etat = preparerEtatProjection({
+      campaignId: id,
+      existe: snap.exists === true,
+      campagne: entree.campagne,
+      produitsDetail: entree.produitsDetail,
+      suivi: entree.suivi || null,
+      maintenantMs,
+      mode,
+    });
+    if (etat) projections[id] = etat;
+  }
+  return projections;
+}
+
+function ecrireProjectionsMouvement(transaction, db, projections) {
+  for (const [campaignId, etat] of Object.entries(projections || {})) {
+    if (!etat || campaignId === 'active_sale') continue;
+    const ref = db.collection('flash_sales').doc(campaignId);
+    if (etat.effet === 'retirer' && etat.existe === true) {
+      transaction.delete(ref);
+    } else if (etat.effet === 'creer' && etat.existe === false && etat.projection) {
+      transaction.create(ref, etat.projection);
+    }
+  }
 }
 
 function ecrireConsommationFlashSucces({
@@ -918,21 +996,16 @@ function ecrireConsommationFlashSucces({
       for (const entree of plan.decision.campagnes) {
         transaction.update(
           db.collection('flash_sale_campaigns').doc(entree.campaignId),
-          {
-            produitsDetail: entree.produitsDetail,
-            updatedAt: new Date(),
-          }
+          majQuotaFlash(entree.produitsDetail, entree.suivi, new Date())
         );
       }
     } else {
       transaction.update(
         db.collection('flash_sale_campaigns').doc(plan.documentCampaignId),
-        {
-          produitsDetail: plan.decision.produitsDetail,
-          updatedAt: new Date(),
-        }
+        majQuotaFlash(plan.decision.produitsDetail, plan.decision.suivi, new Date())
       );
     }
+    ecrireProjectionsMouvement(transaction, db, plan.projections);
     transaction.update(plan.reservationRef, {
       status: 'consumed',
       paymentIntentId,
@@ -1334,6 +1407,7 @@ async function lirePlanLiberationFlashAnnulation({
       reason: motifFlash || 'Montant de l’événement différent du PaymentIntent',
     };
   }
+  const maintenantMs = Date.now();
   const decision = deciderLiberationFlash({
     reservation,
     campagne,
@@ -1347,6 +1421,7 @@ async function lirePlanLiberationFlashAnnulation({
     identiteVerifiee: true,
     campaignIdAttendu: tentative.flashCampaignId,
     documentCampaignId,
+    maintenantMs,
   });
   if (decision.action === 'refuser') {
     return { ok: false, reason: decision.reason };
@@ -1364,12 +1439,22 @@ async function lirePlanLiberationFlashAnnulation({
   if (decision.action === 'liberer' && !aGroupes && (!documentCampaignId || !decision.produitsDetail)) {
     return { ok: false, reason: 'Plan de libération flash incomplet.' };
   }
+  const projections = decision.action === 'liberer'
+    ? await lireProjectionsMouvement(
+      transaction,
+      db,
+      entreesProjectionFlash(decision, aGroupes, documentCampaignId, campagne, campagnesParId),
+      maintenantMs,
+      'liberer'
+    )
+    : {};
   return {
     ok: true,
     decision,
     reservationRef,
     aGroupes,
     documentCampaignId,
+    projections,
   };
 }
 
@@ -1385,21 +1470,16 @@ function ecrireLiberationFlashAnnulation({
       for (const entree of plan.decision.campagnes) {
         transaction.update(
           db.collection('flash_sale_campaigns').doc(entree.campaignId),
-          {
-            produitsDetail: entree.produitsDetail,
-            updatedAt: new Date(),
-          }
+          majQuotaFlash(entree.produitsDetail, entree.suivi, new Date())
         );
       }
     } else {
       transaction.update(
         db.collection('flash_sale_campaigns').doc(plan.documentCampaignId),
-        {
-          produitsDetail: plan.decision.produitsDetail,
-          updatedAt: new Date(),
-        }
+        majQuotaFlash(plan.decision.produitsDetail, plan.decision.suivi, new Date())
       );
     }
+    ecrireProjectionsMouvement(transaction, db, plan.projections);
     transaction.update(plan.reservationRef, {
       status: 'released',
       paymentIntentId,
@@ -1696,6 +1776,7 @@ async function transactionEchecCreationStripe({
     return;
   }
 
+  const maintenantMs = Date.now();
   const decision = deciderLiberationFlash({
     reservation,
     campagne,
@@ -1709,6 +1790,7 @@ async function transactionEchecCreationStripe({
     absencePaymentIntentProuvee: true,
     campaignIdAttendu: attempt.flashCampaignId,
     documentCampaignId,
+    maintenantMs,
   });
   if (decision.action !== 'liberer') {
     marquerIncertaine(attempt, decision.reason || 'LIBERATION_FLASH_NON_PROUVEE');
@@ -1743,6 +1825,14 @@ async function transactionEchecCreationStripe({
     return;
   }
 
+  const projections = await lireProjectionsMouvement(
+    transaction,
+    db,
+    entreesProjectionFlash(decision, aGroupes, documentCampaignId, campagne, campagnesParId),
+    maintenantMs,
+    'liberer'
+  );
+
   if (codePromoTentative) {
     transaction.update(promoRef, {
       status: 'active',
@@ -1759,21 +1849,16 @@ async function transactionEchecCreationStripe({
     for (const entree of decision.campagnes) {
       transaction.update(
         db.collection('flash_sale_campaigns').doc(entree.campaignId),
-        {
-          produitsDetail: entree.produitsDetail,
-          updatedAt: new Date(),
-        }
+        majQuotaFlash(entree.produitsDetail, entree.suivi, new Date())
       );
     }
   } else {
     transaction.update(
       db.collection('flash_sale_campaigns').doc(documentCampaignId),
-      {
-        produitsDetail: decision.produitsDetail,
-        updatedAt: new Date(),
-      }
+      majQuotaFlash(decision.produitsDetail, decision.suivi, new Date())
     );
   }
+  ecrireProjectionsMouvement(transaction, db, projections);
   transaction.update(reservationRef, {
     status: 'released',
     releasedAt: new Date(),
@@ -3463,6 +3548,7 @@ function planifierLiberationAncienneSansFlash({
   paymentIntentAnnuleId,
   uid,
   commandeId,
+  maintenantMs,
 }) {
   const statut = String(previousAttempt.status || '');
   if (['creating', 'uncertain', 'succeeded'].includes(statut)) {
@@ -3576,6 +3662,7 @@ function planifierLiberationAncienneSansFlash({
     absencePaymentIntentProuvee: !ancienneReservation.paymentIntentId && !paymentIntentAnnuleId,
     campaignIdAttendu: unGroupe ? groupes[0].campaignId : undefined,
     documentCampaignId: unGroupe ? groupes[0].campaignId : '',
+    maintenantMs,
   });
   if (decision.action !== 'liberer') {
     return refusFlashTransaction(
@@ -3675,8 +3762,16 @@ async function lireReservationFlash({
       paymentIntentAnnuleId,
       uid,
       commandeId,
+      maintenantMs,
     });
     if (!liberation.ok) return liberation;
+    const projections = await lireProjectionsReservation(
+      transaction,
+      db,
+      liberation.plan,
+      campagnesParId,
+      maintenantMs
+    );
     return {
       ok: true,
       plan: liberation.plan,
@@ -3685,6 +3780,7 @@ async function lireReservationFlash({
       nouvelleReservationRef: null,
       champsTentative: {},
       campagnesParId,
+      projections,
     };
   }
 
@@ -3724,6 +3820,13 @@ async function lireReservationFlash({
     : { ok: true, campagnes: [], liberer: false, creer: false };
 
   if (!plan.ok) return plan;
+  const projections = await lireProjectionsReservation(
+    transaction,
+    db,
+    plan,
+    campagnesParId,
+    maintenantMs
+  );
   return {
     ok: true,
     plan,
@@ -3732,7 +3835,57 @@ async function lireReservationFlash({
     nouvelleReservationRef,
     champsTentative: champsReservationFlash(flash, {}).champsTentative,
     campagnesParId,
+    projections,
   };
+}
+
+function majQuotaFlashReservation(produitsDetail, suivi, updatedAt) {
+  const maj = { produitsDetail, updatedAt };
+  if (!suivi || typeof suivi !== 'object' || Array.isArray(suivi)) return maj;
+  if (suivi.saleClosedAt != null) maj.saleClosedAt = suivi.saleClosedAt;
+  if (suivi.saleCloseReason === 'quota' || suivi.saleCloseReason === 'expired') {
+    maj.saleCloseReason = suivi.saleCloseReason;
+  }
+  if (suivi.saleReopenedAt != null) maj.saleReopenedAt = suivi.saleReopenedAt;
+  if (suivi.leverMasquage === true) {
+    maj.hiddenAt = FieldValue.delete();
+    maj.hiddenBy = FieldValue.delete();
+  }
+  return maj;
+}
+
+async function lireProjectionsReservation(transaction, db, plan, campagnesParId, maintenantMs) {
+  const projections = {};
+  for (const entree of plan.campagnes || []) {
+    const id = typeof entree.campaignId === 'string' ? entree.campaignId.trim() : '';
+    if (!id || id === 'active_sale' || Object.prototype.hasOwnProperty.call(projections, id)) {
+      continue;
+    }
+    const snap = await transaction.get(db.collection('flash_sales').doc(id));
+    const etat = preparerEtatProjection({
+      campaignId: id,
+      existe: snap.exists === true,
+      campagne: campagnesParId[id],
+      produitsDetail: entree.produitsDetail,
+      suivi: entree.suivi || null,
+      maintenantMs,
+      mode: 'reserver',
+    });
+    if (etat) projections[id] = etat;
+  }
+  return projections;
+}
+
+function ecrireProjectionsReservation(transaction, db, projections) {
+  for (const [campaignId, etat] of Object.entries(projections || {})) {
+    if (!etat || campaignId === 'active_sale') continue;
+    const ref = db.collection('flash_sales').doc(campaignId);
+    if (etat.effet === 'retirer' && etat.existe === true) {
+      transaction.delete(ref);
+    } else if (etat.effet === 'creer' && etat.existe === false && etat.projection) {
+      transaction.create(ref, etat.projection);
+    }
+  }
 }
 
 function ecrireReservationFlash({
@@ -3750,12 +3903,10 @@ function ecrireReservationFlash({
   for (const maj of plan.campagnes || []) {
     transaction.update(
       db.collection('flash_sale_campaigns').doc(maj.campaignId),
-      {
-        produitsDetail: maj.produitsDetail,
-        updatedAt: maintenant,
-      }
+      majQuotaFlashReservation(maj.produitsDetail, maj.suivi, maintenant)
     );
   }
+  ecrireProjectionsReservation(transaction, db, planLecture.projections);
   if (plan.liberer && planLecture.ancienneReservationRef) {
     transaction.update(planLecture.ancienneReservationRef, {
       status: 'released',
@@ -5677,6 +5828,9 @@ const {
   retirerProjectionFlash,
   listerCampagnes,
   lireCampagne,
+  classerCampagne,
+  reconcilierCampagnesExpirees,
+  reponseReconciliationExpiree,
   reponsePublicationFlashDesactivee,
 } = require('./flashCampaigns');
 
@@ -5725,18 +5879,51 @@ app.post('/admin/flash-campaigns', requireAdmin, async (req, res) => {
   }
 });
 
+function presenterCampagneFlash(campagne, maintenantMs) {
+  const presentation = classerCampagne(campagne, maintenantMs);
+  return {
+    ...campagne,
+    presentation: {
+      espace: presentation.espace,
+      libelle: presentation.libelle,
+    },
+  };
+}
+
 app.get('/admin/flash-campaigns', requireAdmin, async (req, res) => {
   try {
     if (!db) {
       return res.status(503).json({ error: 'Firestore indisponible' });
     }
 
+    const maintenantMs = Date.now();
     const campagnes = await listerCampagnes({
       db,
       adminUid: req.adminUid,
     });
 
-    return res.json({ success: true, campagnes });
+    return res.json({
+      success: true,
+      campagnes: campagnes.map((campagne) => presenterCampagneFlash(campagne, maintenantMs)),
+    });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
+app.post('/admin/flash-campaigns/reconcile-expired', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const resultat = await reconcilierCampagnesExpirees({
+      db,
+      adminUid: req.adminUid,
+    });
+    const reponse = reponseReconciliationExpiree(resultat);
+
+    return res.status(reponse.status).json(reponse.body);
   } catch (error) {
     return envoyerResultatCampagne(res, error);
   }
@@ -5748,13 +5935,17 @@ app.get('/admin/flash-campaigns/:campaignId', requireAdmin, async (req, res) => 
       return res.status(503).json({ error: 'Firestore indisponible' });
     }
 
+    const maintenantMs = Date.now();
     const campagne = await lireCampagne({
       db,
       adminUid: req.adminUid,
       campaignId: req.params.campaignId,
     });
 
-    return res.json({ success: true, campagne });
+    return res.json({
+      success: true,
+      campagne: presenterCampagneFlash(campagne, maintenantMs),
+    });
   } catch (error) {
     return envoyerResultatCampagne(res, error);
   }
