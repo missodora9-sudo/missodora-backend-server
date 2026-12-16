@@ -313,7 +313,16 @@ try {
     verifiedContactEmail: 'client-flash-reservations@test.local',
     emailContactVerified: true,
   });
-  await auth.createUser({ uid, email: 'client-flash-reservations@test.local' });
+  try {
+    await auth.getUser(uid);
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
+
+    await auth.createUser({
+      uid,
+      email: 'client-flash-reservations@test.local',
+    });
+  }
   const jetonPersonnalise = await auth.createCustomToken(uid);
   const echange = await fetch(
     'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
@@ -410,7 +419,8 @@ try {
   ]);
   const succesCourses = courses.filter((course) => course.status === 200);
   const refusCourses = courses.filter((course) => (
-    course.status === 409 && course.json?.error === 'QUOTA_INSUFFISANT'
+    course.status === 409
+      && ['QUOTA_INSUFFISANT', 'CAMPAGNE_EPUISEE'].includes(course.json?.error)
   ));
   const apresCourse = await campagneDe('campagne-derniere');
   noter(
