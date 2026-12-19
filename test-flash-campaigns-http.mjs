@@ -26,10 +26,10 @@ if (process.env.MISSODORA_ENV !== 'test') {
 if (projets.length === 0 || projets.some((id) => id !== 'demo-no-project')) {
   arret('le projet doit etre demo-no-project.');
 }
-if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8080') {
+if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8180') {
   arret(`Firestore Emulator inattendu : ${process.env.FIRESTORE_EMULATOR_HOST || '(absent)'}`);
 }
-if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9099') {
+if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9199') {
   arret(`Auth Emulator inattendu : ${process.env.FIREBASE_AUTH_EMULATOR_HOST || '(absent)'}`);
 }
 if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
@@ -76,8 +76,8 @@ async function verifierEmulateurs() {
   let firestore;
   let auth;
   try {
-    firestore = await lireTexte('http://127.0.0.1:8080/');
-    auth = await lireTexte('http://127.0.0.1:9099/');
+    firestore = await lireTexte('http://127.0.0.1:8180/');
+    auth = await lireTexte('http://127.0.0.1:9199/');
   } catch (error) {
     arret(`emulateurs injoignables : ${error.message}`);
   }
@@ -97,7 +97,7 @@ async function jetonPour(auth, uid, email, admin) {
   }
   const jetonPersonnalise = await auth.createCustomToken(uid);
   const response = await fetch(
-    'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
+    'http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -222,11 +222,12 @@ try {
   const envServeur = {
     ...process.env,
     MISSODORA_ENV: 'test',
+    MISSODORA_STRIPE_SIMULE: 'emulator',
     GCLOUD_PROJECT: 'demo-no-project',
     GOOGLE_CLOUD_PROJECT: 'demo-no-project',
     FIREBASE_PROJECT_ID: 'demo-no-project',
-    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
-    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099',
+    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8180',
+    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9199',
     PORT: port,
   };
   delete envServeur.GOOGLE_APPLICATION_CREDENTIALS;

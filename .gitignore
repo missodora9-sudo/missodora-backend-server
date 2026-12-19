@@ -7,3 +7,6 @@ serviceAccount*.json
 *service-account*.json
 *.pem
 *.key
+
+# Dossier de tests locaux (à ne pas commiter)
+_tests-locaux/

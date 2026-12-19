@@ -41,11 +41,11 @@ if (isIsolatedTest) {
   delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
   const expectedProject = 'demo-no-project';
 
-  if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8080') {
+  if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8180') {
     throw new Error('ISOLATION REFUSÉE : Firestore Emulator incorrect.');
   }
 
-  if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9099') {
+  if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9199') {
     throw new Error('ISOLATION REFUSÉE : Authentication Emulator incorrect.');
   }
 
@@ -406,6 +406,7 @@ if (
 // Il ne remplace jamais un appel Stripe hors de cet environnement.
 const stripeSimule = isIsolatedTest && process.env.MISSODORA_STRIPE_SIMULE === 'emulator';
 const intentsSimules = new Map();
+const clesIdempotenceSimulees = new Map();
 
 function erreurStripeSimulee(type, code, statusCode) {
   const error = new Error(code);
@@ -488,23 +489,31 @@ async function creerPaymentIntentStripe(params, idempotencyKey, scenario) {
     throw erreurStripeSimulee('StripeAPIError', 'api_error', 500);
   }
 
-  const id = `pi_sim_${params.metadata.attemptId}`;
-  if (scenario === 'reponse_perdue') {
-    intentsSimules.set(id, {
-      id,
-      amount: params.amount,
-      currency: params.currency,
-      status: 'requires_payment_method',
-      client_secret: `${id}_secret_sim`,
-      metadata: { ...params.metadata },
-      payment_method: null,
-      amount_received: 0,
-    });
+  if (typeof idempotencyKey !== 'string' || !idempotencyKey.trim()) {
+    throw new Error('Clé idempotence simulée absente.');
   }
-  if (scenario === 'connection' || scenario === 'timeout' || scenario === 'reponse_perdue') {
+
+  const empreinte = JSON.stringify(params);
+  const entreeExistante = clesIdempotenceSimulees.get(idempotencyKey);
+
+  if (entreeExistante) {
+    if (entreeExistante.empreinte !== empreinte) {
+      throw erreurStripeSimulee('StripeIdempotencyError', 'idempotency_error', 400);
+    }
+
+    const intentExistant = intentsSimules.get(entreeExistante.intentId);
+    if (!intentExistant) {
+      throw erreurStripeSimulee('StripeInvalidRequestError', 'resource_missing', 404);
+    }
+
+    return intentExistant;
+  }
+
+  if (scenario === 'connection' || scenario === 'timeout') {
     throw erreurStripeSimulee('StripeConnectionError', 'connection_error');
   }
 
+  const id = `pi_sim_${params.metadata.attemptId}`;
   const intent = {
     id,
     amount: params.amount,
@@ -515,10 +524,19 @@ async function creerPaymentIntentStripe(params, idempotencyKey, scenario) {
     payment_method: null,
     amount_received: 0,
   };
+
   intentsSimules.set(id, intent);
+  clesIdempotenceSimulees.set(idempotencyKey, {
+    empreinte,
+    intentId: id,
+  });
+
+  if (scenario === 'reponse_perdue') {
+    throw erreurStripeSimulee('StripeConnectionError', 'connection_error');
+  }
+
   return intent;
 }
-
 function vuePaymentIntentSimule(intent, scenario) {
   if (!scenario || scenario === 'created') return intent;
   const copie = {
@@ -1906,6 +1924,7 @@ async function transactionFinaliserCreationPaymentIntent({
   montantCents,
   detailFacturation,
   reductionPromo,
+  autoriserTentativeCreated = false,
 }) {
   const snap = await transaction.get(commandeRef);
   if (!snap.exists) return { ok: false };
@@ -1913,6 +1932,20 @@ async function transactionFinaliserCreationPaymentIntent({
   const latest = snap.data();
   const attempt = latest.paymentCreationAttempt || {};
   if (attempt.attemptId !== attemptId) return { ok: false };
+
+  if (
+    attempt.paymentIntentId
+    && String(attempt.paymentIntentId) !== paymentIntent.id
+  ) {
+    return { ok: false, code: 'PAYMENT_INTENT_TENTATIVE_DIFFERENT' };
+  }
+
+  if (
+    latest.stripePaymentIntentId
+    && String(latest.stripePaymentIntentId) !== paymentIntent.id
+  ) {
+    return { ok: false, code: 'PAYMENT_INTENT_COMMANDE_DIFFERENT' };
+  }
 
   const listeFlash = Array.isArray(attempt.flashCampaignIds)
     && attempt.flashCampaignIds.length > 0;
@@ -1942,7 +1975,12 @@ async function transactionFinaliserCreationPaymentIntent({
   }
 
   if (latest.statut === 'payée') return { ok: false };
-  if (attempt.status !== 'creating') return { ok: false };
+  if (
+    !['creating', 'uncertain'].includes(String(attempt.status || '')) &&
+    !(autoriserTentativeCreated && attempt.status === 'created')
+  ) {
+    return { ok: false, code: 'STATUT_TENTATIVE_NON_AUTORISE' };
+  }
 
   if (attempt.flashCampaignId) {
     if (
@@ -2013,7 +2051,11 @@ async function transactionFinaliserCreationPaymentIntent({
       const reservationCorrespond = promo.status === 'reserved'
         && String(promo.reservedByUid || '') === uid
         && String(promo.reservedCommandeId || '') === commandeRef.id
-        && String(promo.reservedAttemptId || '') === attemptId;
+        && String(promo.reservedAttemptId || '') === attemptId
+        && (
+          !promo.reservedPaymentIntentId
+          || String(promo.reservedPaymentIntentId) === paymentIntent.id
+        );
       if (reservationCorrespond) {
         transaction.update(promoRef, {
           reservedPaymentIntentId: paymentIntent.id,
@@ -2023,6 +2065,12 @@ async function transactionFinaliserCreationPaymentIntent({
         promoReservationOk = false;
       }
     }
+  }
+
+  if (!promoReservationOk) {
+    const error = new Error('PROMO_RESERVATION_INCONSISTENT');
+    error.code = 'PROMO_RESERVATION_INCONSISTENT';
+    throw error;
   }
 
   if (reservationRef && reservation?.status === 'reserved') {
@@ -5437,7 +5485,9 @@ const attemptId = crypto.randomUUID();
 
       // 3. Enregistrer le PaymentIntent sans écraser un webhook
       // qui aurait déjà confirmé le paiement.
-      const finalisation = await db.runTransaction((transaction) => (
+      let finalisation;
+      try {
+        finalisation = await db.runTransaction((transaction) => (
         transactionFinaliserCreationPaymentIntent({
           transaction,
           db,
@@ -5450,10 +5500,9 @@ const attemptId = crypto.randomUUID();
           detailFacturation: recalcul.detail,
           reductionPromo,
         })
-      ));
+        ));
 
-
-      if (!finalisation.ok) {
+        if (!finalisation.ok) {
         console.error(
           'PaymentIntent créé mais enregistrement Firestore non confirmé:',
           paymentIntent.id,
@@ -5464,61 +5513,35 @@ const attemptId = crypto.randomUUID();
           error: 'PAYMENT_INTENT_CREATED_BUT_NOT_SAVED',
           message: 'Le paiement doit être vérifié avant toute nouvelle tentative.'
         });
-      }
-
-
-      // Une réservation promo non confirmée interdit de poursuivre le paiement.
-      if (finalisation.promoReservationOk === false) {
-        console.error(
-          'Anomalie de réservation promo :',
-          {
-            commandeId: commandeRef.id,
-            paymentIntentId: paymentIntent.id,
-            attemptId,
-            codePromo: codePromoNormalise
-          }
-        );
-
-        try {
-          const intentAnnule = await annulerPaymentIntentStripe(
-            paymentIntent.id
-          );
-
-          if (intentAnnule.status !== 'canceled') {
-            console.error(
-              'Annulation du PaymentIntent non confirmée :',
-              intentAnnule.id,
-              intentAnnule.status
-            );
-
+        }
+      } catch (error) {
+        if (error?.code === 'PROMO_RESERVATION_INCONSISTENT') {
+          try {
+            const intentAnnule = await annulerPaymentIntentStripe(paymentIntent.id);
+            if (intentAnnule.status !== 'canceled') {
+              console.error('Annulation du PaymentIntent non confirmée :', intentAnnule.id, intentAnnule.status);
+              return res.status(409).json({
+                error: 'ANNULATION_PAYMENT_INTENT_NON_CONFIRMEE',
+                message: 'Le paiement est bloqué et doit être vérifié avant toute nouvelle tentative.'
+              });
+            }
+            console.log('PaymentIntent annulé après anomalie de réservation promo :', intentAnnule.id);
+          } catch (erreurAnnulation) {
+            console.error('Impossible de confirmer l’annulation après anomalie promo :', erreurAnnulation);
             return res.status(409).json({
-              error: 'PROMO_RESERVATION_NON_CONFIRMEE',
-              message: 'La réservation du code promo n’a pas été confirmée. Le paiement ne peut pas continuer.'
+              error: 'ANNULATION_PAYMENT_INTENT_NON_CONFIRMEE',
+              message: 'Le paiement est bloqué et doit être vérifié avant toute nouvelle tentative.'
             });
           }
-
-          console.log(
-            'PaymentIntent annulé après anomalie de réservation promo :',
-            intentAnnule.id
-          );
-
-        } catch (erreurAnnulation) {
-          console.error(
-            'Impossible de confirmer l’annulation après anomalie promo :',
-            erreurAnnulation
-          );
-
           return res.status(409).json({
-            error: 'ANNULATION_PAYMENT_INTENT_NON_CONFIRMEE',
-            message: 'Le paiement est bloqué et doit être vérifié avant toute nouvelle tentative.'
+            error: 'PROMO_RESERVATION_NON_CONFIRMEE',
+            message: 'La réservation du code promo a échoué. Aucun paiement ne peut continuer.'
           });
         }
-
-        return res.status(409).json({
-          error: 'PROMO_RESERVATION_NON_CONFIRMEE',
-          message: 'La réservation du code promo a échoué. Aucun paiement ne peut continuer.'
-        });
+        console.error('❌ Erreur création PaymentIntent:', error);
+        return res.status(500).json({ error: 'Impossible de créer le paiement' });
       }
+
 
 
       console.log('✅ PaymentIntent enregistré:', {
@@ -5551,6 +5574,362 @@ const attemptId = crypto.randomUUID();
 
 
 // =====================================================
+app.post('/recover-payment-intent', requireUser, async (req, res) => {
+  let commandeRef = null;
+  let recoveryToken = null;
+
+  const libererVerrou = async () => {
+    if (!commandeRef || !recoveryToken || !db) return;
+
+    try {
+      await db.runTransaction(async (transaction) => {
+        const snap = await transaction.get(commandeRef);
+        if (!snap.exists) return;
+
+        const lock = snap.data().paymentRecoveryLock || {};
+        if (lock.token === recoveryToken) {
+          transaction.update(commandeRef, {
+            paymentRecoveryLock: FieldValue.delete(),
+            updatedAt: new Date(),
+          });
+        }
+      });
+    } catch (error) {
+      console.error('[PAYMENT RECOVERY] Libération verrou impossible:', error);
+    }
+  };
+
+  try {
+    if (!stripe || !db) {
+      return res.status(503).json({ error: 'SERVICE_PAIEMENT_INDISPONIBLE' });
+    }
+
+    const commandeId = String(req.body?.commandeId || '').trim();
+
+    if (!commandeId) {
+      return res.status(400).json({ error: 'PARAMETRES_RECUPERATION_INVALIDES' });
+    }
+
+    const userDoc = await db.collection('users').doc(req.uid).get();
+    if (!userDoc.exists) {
+      return res.status(403).json({ error: 'UTILISATEUR_INCONNU' });
+    }
+
+    const userData = userDoc.data();
+    const email = String(userData.email || '').trim().toLowerCase();
+    const verifiedEmail = String(userData.verifiedContactEmail || '').trim().toLowerCase();
+    const emailVerified =
+      userData.emailContactVerified === true &&
+      email !== '' &&
+      email === verifiedEmail;
+
+    if (!emailVerified) {
+      return res.status(403).json({ error: 'EMAIL_NOT_VERIFIED' });
+    }
+
+    commandeRef = db.collection('commandes').doc(commandeId);
+    let commandeSnap = await commandeRef.get();
+
+    if (!commandeSnap.exists) {
+      const query = await db.collection('commandes')
+        .where('guestOrderId', '==', commandeId)
+        .where('userId', '==', req.uid)
+        .limit(1)
+        .get();
+
+      if (!query.empty) {
+        commandeSnap = query.docs[0];
+        commandeRef = commandeSnap.ref;
+      }
+    }
+
+    if (!commandeSnap.exists) {
+      return res.status(404).json({ error: 'COMMANDE_INTROUVABLE' });
+    }
+
+    const commande = commandeSnap.data();
+
+    if (String(commande.userId || '') !== req.uid) {
+      return res.status(403).json({ error: 'COMMANDE_NON_AUTORISEE' });
+    }
+
+    if (!estStatutPayable(commande.statut)) {
+      return res.status(409).json({ error: 'COMMANDE_NON_PAYABLE' });
+    }
+
+    const attempt = commande.paymentCreationAttempt || {};
+
+    const attemptId = String(attempt.attemptId || '').trim();
+    if (!attemptId) {
+      return res.status(409).json({ error: 'TENTATIVE_PAIEMENT_INTROUVABLE' });
+    }
+
+    if (!['uncertain', 'created'].includes(String(attempt.status || ''))) {
+      return res.status(409).json({
+        error: 'STATUT_TENTATIVE_NON_RECUPERABLE',
+        status: attempt.status || null,
+      });
+    }
+
+    const montantCents = Number(attempt.amountCents);
+    const idempotencyKey = String(attempt.idempotencyKey || '').trim();
+    const idEnregistre = String(attempt.paymentIntentId || '').trim();
+    const idCommande = String(commande.stripePaymentIntentId || '').trim();
+
+    if (!Number.isSafeInteger(montantCents) || montantCents <= 0) {
+      return res.status(409).json({ error: 'MONTANT_TENTATIVE_INVALIDE' });
+    }
+
+    if (idEnregistre && idCommande && idEnregistre !== idCommande) {
+      return res.status(409).json({ error: 'PAYMENT_INTENT_IDS_DIVERGENTS' });
+    }
+
+    const paymentIntentId = idEnregistre || idCommande;
+
+    if (attempt.status === 'created' && !paymentIntentId) {
+      return res.status(409).json({ error: 'RECUPERATION_MANUELLE_REQUISE' });
+    }
+
+    if (!paymentIntentId) {
+      const createdAt = attempt.createdAt?.toDate
+        ? attempt.createdAt.toDate()
+        : new Date(attempt.createdAt);
+
+      const ageMs = Date.now() - createdAt.getTime();
+
+      if (
+        !idempotencyKey ||
+        !Number.isFinite(ageMs) ||
+        ageMs < 0 ||
+        ageMs >= 23 * 60 * 60 * 1000
+      ) {
+        return res.status(409).json({
+          error: 'RECUPERATION_MANUELLE_REQUISE',
+        });
+      }
+    }
+
+    recoveryToken = crypto.randomUUID();
+
+    const verrouAcquis = await db.runTransaction(async (transaction) => {
+      const snap = await transaction.get(commandeRef);
+      if (!snap.exists) return false;
+
+      const latest = snap.data();
+      const latestAttempt = latest.paymentCreationAttempt || {};
+
+      if (
+        String(latest.userId || '') !== req.uid ||
+        latestAttempt.attemptId !== attemptId ||
+        !['uncertain', 'created'].includes(String(latestAttempt.status || '')) ||
+        Number(latestAttempt.amountCents) !== montantCents ||
+        String(latestAttempt.idempotencyKey || '').trim() !== idempotencyKey ||
+        (latestAttempt.status === 'created' && (
+          String(latestAttempt.paymentIntentId || '') !== paymentIntentId ||
+          String(latest.stripePaymentIntentId || '') !== paymentIntentId
+        ))
+      ) {
+        return false;
+      }
+
+      const lock = latest.paymentRecoveryLock || {};
+      const expiration = lock.expiresAt?.toDate
+        ? lock.expiresAt.toDate().getTime()
+        : new Date(lock.expiresAt || 0).getTime();
+
+      if (lock.token && Number.isFinite(expiration) && expiration > Date.now()) {
+        return false;
+      }
+
+      transaction.update(commandeRef, {
+        paymentRecoveryLock: {
+          token: recoveryToken,
+          attemptId,
+          createdAt: new Date(),
+          expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+        },
+        updatedAt: new Date(),
+      });
+
+      return true;
+    });
+
+    if (!verrouAcquis) {
+      recoveryToken = null;
+      return res.status(409).json({ error: 'RECUPERATION_DEJA_EN_COURS_OU_TENTATIVE_MODIFIEE' });
+    }
+
+    const scenario = scenarioStripe(req);
+    let paymentIntent;
+
+    if (paymentIntentId) {
+      paymentIntent = await lirePaymentIntentStripe(paymentIntentId, scenario);
+    } else {
+      paymentIntent = await creerPaymentIntentStripe({
+        amount: montantCents,
+        currency: 'eur',
+        automatic_payment_methods: { enabled: true },
+        metadata: {
+          uid: req.uid,
+          commandeId: commandeRef.id,
+          attemptId,
+          integration_check: 'accept_a_payment',
+        },
+      }, idempotencyKey, scenario);
+    }
+
+    if (
+      !paymentIntent ||
+      !paymentIntent.id ||
+      Number(paymentIntent.amount) !== montantCents ||
+      String(paymentIntent.currency || '').toLowerCase() !== 'eur' ||
+      String(paymentIntent.metadata?.uid || '') !== req.uid ||
+      String(paymentIntent.metadata?.commandeId || '') !== commandeRef.id ||
+      String(paymentIntent.metadata?.attemptId || '') !== attemptId ||
+      (paymentIntentId && paymentIntent.id !== paymentIntentId)
+    ) {
+      return res.status(409).json({ error: 'PAYMENT_INTENT_INCOHERENT_RECUPERATION_BLOQUEE' });
+    }
+
+    const statutStripe = String(paymentIntent.status || '');
+
+    if (statutStripe === 'canceled') {
+      return res.status(409).json({
+        error: 'PAYMENT_INTENT_ANNULE_VERIFICATION_REQUISE',
+        status: statutStripe,
+      });
+    }
+
+    const statutsAvecSecret = [
+      'requires_payment_method',
+      'requires_confirmation',
+      'requires_action',
+    ];
+
+    if (
+      !statutsAvecSecret.includes(statutStripe) &&
+      statutStripe !== 'processing' &&
+      statutStripe !== 'succeeded'
+    ) {
+      return res.status(409).json({
+        error: 'STATUT_STRIPE_NON_RECUPERABLE',
+        status: statutStripe,
+      });
+    }
+
+    if (
+      statutsAvecSecret.includes(statutStripe) &&
+      typeof paymentIntent.client_secret !== 'string'
+    ) {
+      return res.status(409).json({ error: 'CLIENT_SECRET_ABSENT' });
+    }
+
+    let finalisation;
+    try {
+      finalisation = await db.runTransaction(async (transaction) => {
+      const snap = await transaction.get(commandeRef);
+      if (!snap.exists) return { ok: false, code: 'COMMANDE_INTROUVABLE' };
+
+      const latest = snap.data();
+      const lock = latest.paymentRecoveryLock || {};
+
+      if (lock.token !== recoveryToken || lock.attemptId !== attemptId) {
+        return { ok: false, code: 'VERROU_RECUPERATION_PERDU' };
+      }
+
+      const latestAttempt = latest.paymentCreationAttempt || {};
+
+      if (
+        latestAttempt.attemptId !== attemptId ||
+        !['uncertain', 'created', 'succeeded'].includes(String(latestAttempt.status || ''))
+      ) {
+        return { ok: false, code: 'TENTATIVE_MODIFIEE_PENDANT_RECUPERATION' };
+      }
+
+      const resultat = await transactionFinaliserCreationPaymentIntent({
+        transaction,
+        db,
+        commandeRef,
+        attemptId,
+        paymentIntent,
+        uid: req.uid,
+        codePromoNormalise: attempt.codePromo || null,
+        montantCents,
+        detailFacturation: latest.detailFacturation,
+        reductionPromo: attempt.reductionAppliquee || 0,
+        autoriserTentativeCreated: true,
+      });
+
+      transaction.update(commandeRef, {
+        paymentRecoveryLock: FieldValue.delete(),
+        updatedAt: new Date(),
+      });
+
+      return resultat;
+      });
+    } catch (error) {
+      if (error?.code === 'PROMO_RESERVATION_INCONSISTENT') {
+        return res.status(409).json({
+          error: 'PROMO_RESERVATION_NON_CONFIRMEE',
+          manualReview: true,
+        });
+      }
+      console.error('[PAYMENT RECOVERY] Erreur:', error);
+      return res.status(503).json({
+        error: 'RECUPERATION_PAIEMENT_INDISPONIBLE',
+        manualReview: true,
+      });
+    }
+
+
+    recoveryToken = null;
+
+    if (!finalisation?.ok) {
+      return res.status(409).json({
+        error: finalisation?.code || 'FINALISATION_RECUPERATION_REFUSEE',
+        manualReview: true,
+      });
+    }
+
+    if (finalisation.alreadyPaid || statutStripe === 'succeeded') {
+      return res.json({
+        paymentIntentId: paymentIntent.id,
+        montantRecalcule: montantCents,
+        alreadyPaid: Boolean(finalisation.alreadyPaid),
+        status: finalisation.alreadyPaid ? 'alreadyPaid' : 'processing',
+        recovered: true,
+      });
+    }
+
+    if (statutStripe === 'processing') {
+      return res.json({
+        paymentIntentId: paymentIntent.id,
+        montantRecalcule: montantCents,
+        alreadyPaid: false,
+        status: 'processing',
+        recovered: true,
+      });
+    }
+
+    return res.json({
+      clientSecret: paymentIntent.client_secret,
+      paymentIntentId: paymentIntent.id,
+      montantRecalcule: montantCents,
+      alreadyPaid: false,
+      status: 'recovered',
+      recovered: true,
+    });
+  } catch (error) {
+    console.error('[PAYMENT RECOVERY] Erreur:', error);
+    return res.status(503).json({
+      error: 'RECUPERATION_PAIEMENT_INDISPONIBLE',
+      manualReview: true,
+    });
+  } finally {
+    await libererVerrou();
+  }
+});
+
 // 💳 TEST STRIPE
 // =====================================================
 
@@ -6794,7 +7173,7 @@ app.get('/', (req, res) => {
 // 🚀 DÉMARRAGE RENDER
 // =====================================================
 
-app.listen(PORT, '0.0.0.0', () => {
+app.listen(PORT, isIsolatedTest ? '127.0.0.1' : '0.0.0.0', () => {
   console.log(`🚀 Server running on port ${PORT}`);
 
   console.log(
