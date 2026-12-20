@@ -7284,6 +7284,7 @@ const {
   retirerProjectionFlash,
   listerCampagnes,
   lireCampagne,
+  retirerCampagneHistorique,
   classerCampagne,
   reconcilierCampagnesExpirees,
   reponseReconciliationExpiree,
@@ -7425,6 +7426,29 @@ app.post('/admin/flash-campaigns/:campaignId/publish', requireAdmin, async (req,
       status: 'active',
       campagne: resultat.campagne,
       projection: resultat.projection,
+    });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
+app.post('/admin/flash-campaigns/:campaignId/archive-historique', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const resultat = await retirerCampagneHistorique({
+      db,
+      adminUid: req.adminUid,
+      campaignId: req.params.campaignId,
+    });
+
+    return res.json({
+      success: true,
+      historyArchived: true,
+      dejaArchivee: resultat.dejaArchivee,
+      campagne: resultat.campagne,
     });
   } catch (error) {
     return envoyerResultatCampagne(res, error);

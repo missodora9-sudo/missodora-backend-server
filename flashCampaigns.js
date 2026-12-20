@@ -873,11 +873,56 @@ async function retirerProjectionFlash({ db, adminUid, campaignId, maintenantMs }
   });
 }
 
+function campagneArchiveeHistorique(campagne) {
+  return Boolean(campagne && campagne.historyArchived === true);
+}
+
+function campagneTermineePourHistorique(campagne, maintenantMs) {
+  if (!campagne || typeof campagne !== 'object' || Array.isArray(campagne)) {
+    return false;
+  }
+
+  if (campagne.status === STATUT_FERMEE && campagne.published !== true) {
+    return true;
+  }
+
+  const instant = instantSuivi(maintenantMs);
+  if (instant === null || !campagnePublieeActive(campagne)) {
+    return false;
+  }
+
+  if (campagneExpiree(campagne, instant)) {
+    return true;
+  }
+
+  if (quantiteReserveePositive(campagne) || reouvertureValable(campagne, instant)) {
+    return false;
+  }
+
+  return classerCampagne(campagne, instant).espace === 'historique'
+    && campagneEpuisee(campagne);
+}
+
+function motifRefusRetraitHistorique(campagne, maintenantMs) {
+  if (campagne && campagne.status === STATUT_BROUILLON) {
+    return 'Une campagne future ou non publiée ne peut pas être retirée de l\'historique.';
+  }
+  if (campagneVendable(campagne, maintenantMs)) {
+    return 'Une campagne en cours ne peut pas être retirée de l\'historique.';
+  }
+  if (quantiteReserveePositive(campagne) && !campagneExpiree(campagne, instantSuivi(maintenantMs))) {
+    return 'Cette campagne a encore des paiements en attente. Elle ne peut pas être retirée de l\'historique.';
+  }
+  return 'Seule une campagne terminée peut être retirée de l\'historique.';
+}
+
 async function listerCampagnes({ db, adminUid }) {
   exigerAdminUid(adminUid);
 
   const snap = await db.collection('flash_sale_campaigns').get();
-  return snap.docs.map((docSnap) => docSnap.data());
+  return snap.docs
+    .map((docSnap) => docSnap.data())
+    .filter((campagne) => !campagneArchiveeHistorique(campagne));
 }
 
 async function lireCampagne({ db, adminUid, campaignId }) {
@@ -898,6 +943,58 @@ async function lireCampagne({ db, adminUid, campaignId }) {
     }
 
     return snap.data();
+  });
+}
+
+async function retirerCampagneHistorique({ db, adminUid, campaignId, maintenantMs }) {
+  const historyArchivedBy = exigerAdminUid(adminUid);
+  const id = typeof campaignId === 'string' ? campaignId.trim() : '';
+
+  if (!id) {
+    throw erreur(400, 'CAMPAGNE_ID_REQUIS', 'Identifiant de campagne obligatoire.');
+  }
+
+  const instant = maintenantMs === undefined ? Date.now() : instantSuivi(maintenantMs);
+  if (instant === null) {
+    throw erreur(400, 'DUREE_INVALIDE', 'Horodatage de retrait illisible.');
+  }
+
+  const ref = db.collection('flash_sale_campaigns').doc(id);
+
+  return db.runTransaction(async (transaction) => {
+    const snap = await transaction.get(ref);
+
+    if (!snap.exists) {
+      throw erreur(404, 'CAMPAGNE_INTROUVABLE', 'Campagne introuvable.');
+    }
+
+    const campagne = snap.data();
+
+    if (campagneArchiveeHistorique(campagne)) {
+      return { campagne, dejaArchivee: true };
+    }
+
+    if (!campagneTermineePourHistorique(campagne, instant)) {
+      throw erreur(
+        409,
+        'CAMPAGNE_NON_TERMINEE',
+        motifRefusRetraitHistorique(campagne, instant)
+      );
+    }
+
+    const maj = {
+      historyArchived: true,
+      historyArchivedAt: new Date(),
+      historyArchivedBy,
+      updatedAt: new Date(),
+    };
+
+    transaction.update(ref, maj);
+
+    return {
+      campagne: { ...campagne, ...maj },
+      dejaArchivee: false,
+    };
   });
 }
 
@@ -2042,6 +2139,9 @@ module.exports = {
   retirerProjectionFlash,
   listerCampagnes,
   lireCampagne,
+  campagneArchiveeHistorique,
+  campagneTermineePourHistorique,
+  retirerCampagneHistorique,
   reconcilierCampagnesExpirees,
   reponseReconciliationExpiree,
   articleRevendiqueFlash,
