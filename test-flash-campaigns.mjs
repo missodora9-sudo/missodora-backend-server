@@ -27,6 +27,8 @@ const {
   lireCampagne,
   reconcilierCampagnesExpirees,
   reponseReconciliationExpiree,
+  reconcilierProjectionsPubliques,
+  reponseReconciliationProjections,
   normaliserGroupesReservation,
   empreinteGroupes,
   reservationCompatibleAvecGroupes,
@@ -818,8 +820,9 @@ test('publie un brouillon avec une date serveur et la projection exacte', async 
   assert.deepEqual(Object.keys(resultat.projection).sort(), ['campaignId', 'endTimestamp', 'produitsDetail']);
   assert.deepEqual(
     Object.keys(resultat.projection.produitsDetail[0]).sort(),
-    ['contenance', 'flashId', 'prixFlash', 'productId']
+    ['contenance', 'flashId', 'prixFlash', 'productId', 'quantiteDisponible']
   );
+  assert.equal(resultat.projection.produitsDetail[0].quantiteDisponible, campagne.produitsDetail[0].quotaInitial);
   assert.equal(resultat.projection.produitsDetail[0].quotaInitial, undefined);
   assert.equal(resultat.projection.produitsDetail[0].quantiteReservee, undefined);
   assert.equal(resultat.projection.produitsDetail[0].quantiteConsommee, undefined);
@@ -1842,6 +1845,7 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
     "app.get('/admin/flash-campaigns/:campaignId', requireAdmin",
     "app.post('/admin/flash-campaigns/:campaignId/publish', requireAdmin",
     "app.post('/admin/flash-campaigns/:campaignId/close', requireAdmin",
+    "app.post('/admin/flash-campaigns/reconcile-projections', requireAdmin",
   ];
 
   for (const route of routesAdmin) {
@@ -3003,8 +3007,16 @@ test('la revalidation des groupes exige la liste complète des campagnes', () =>
 function chargerReservationFlashTransaction() {
   const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
   const debut = source.indexOf('function refusFlashTransaction');
-  const fin = source.indexOf("app.post('/create-payment-intent'");
+  const apresDebut = debut >= 0 ? source.slice(debut) : '';
+  const relatifApp = apresDebut.search(/\napp\./);
+  const fin = relatifApp >= 0
+    ? debut + relatifApp
+    : source.indexOf("app.post('/create-payment-intent'");
   assert.ok(debut > 0 && fin > debut);
+  const tranche = source.slice(debut, fin);
+  assert.equal(/\bapp\./.test(tranche), false);
+  assert.equal(tranche.includes('async function lireReservationFlash'), true);
+  assert.equal(tranche.includes('function ecrireReservationFlash'), true);
   assert.equal(source.includes('CAMPAGNES_FLASH_MULTIPLES'), false);
   return new Function(
     'normaliserGroupesReservation',
@@ -3012,7 +3024,7 @@ function chargerReservationFlashTransaction() {
     'deciderLiberationFlash',
     'preparerEtatProjection',
     'FieldValue',
-    `${source.slice(debut, fin)}\nreturn { lireReservationFlash, ecrireReservationFlash };`
+    `${tranche}\nreturn { lireReservationFlash, ecrireReservationFlash };`
   )(
     normaliserGroupesReservation,
     preparerReservationFlash,
@@ -6147,7 +6159,7 @@ test('une publication avec des quotas mixtes est acceptée', async () => {
   verifierStockIntact(base);
 });
 
-test('la projection publique omet les lignes sans disponibilité', () => {
+test('la projection publique publie le reste, y compris zéro', () => {
   const campagne = campagneClassee({
     campaignId: 'campagne-projection',
     produitsDetail: [
@@ -6163,12 +6175,29 @@ test('la projection publique omet les lignes sans disponibilité', () => {
   const projection = construireProjectionActiveSale(campagne);
 
   assert.deepEqual(campagne, avant);
-  assert.deepEqual(projection.produitsDetail, [{
-    productId: '101',
-    contenance: '50ml',
-    prixFlash: 90,
-    flashId: 'flash-visible',
-  }]);
+  assert.deepEqual(projection.produitsDetail, [
+    {
+      productId: '101',
+      contenance: '50ml',
+      prixFlash: 90,
+      flashId: 'flash-visible',
+      quantiteDisponible: 4,
+    },
+    {
+      productId: '102',
+      contenance: '100ml',
+      prixFlash: 100,
+      flashId: null,
+      quantiteDisponible: 0,
+    },
+    {
+      productId: '103',
+      contenance: '100ml',
+      prixFlash: 80,
+      flashId: null,
+      quantiteDisponible: 0,
+    },
+  ]);
   assert.equal(Object.hasOwn(projection, 'stockLeft'), false);
   assert.equal(projection.campaignId, 'campagne-projection');
 });
@@ -6207,8 +6236,10 @@ test('le document source conserve les lignes à quota zéro', async () => {
   assert.equal(source.produitsDetail[1].quantiteConsommee, 0);
   assert.deepEqual(
     projection.produitsDetail.map((ligne) => ligne.productId),
-    ['101']
+    ['101', '102']
   );
+  assert.equal(projection.produitsDetail[0].quantiteDisponible, 4);
+  assert.equal(projection.produitsDetail[1].quantiteDisponible, 0);
   assert.equal(source.presentation, undefined);
   assert.equal(Object.hasOwn(source, 'stockLeft'), false);
   verifierZoneIntouchable(base);
@@ -6298,7 +6329,7 @@ test('une réservation qui épuise une campagne supprime sa projection', async (
   verifierVenteActive(base);
 });
 
-test('une réservation qui n\'épuise pas la campagne conserve sa projection', async () => {
+test('une réservation qui n\'épuise pas la campagne actualise le reste public', async () => {
   const base = creerFausseBase();
   poserVenteActive(base);
   poserCampagne(base, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 0, 0));
@@ -6319,11 +6350,12 @@ test('une réservation qui n\'épuise pas la campagne conserve sa projection', a
   assert.equal(resultat.ok, true);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 1);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').saleClosedAt, undefined);
-  assert.deepEqual(base.lireChemin('flash_sales/campagne-a'), projection);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 4);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quotaInitial, undefined);
   assert.equal(operations.some((operation) => (
     operation.path === 'flash_sales/campagne-a'
-    && (operation.type === 'delete' || operation.type === 'create' || operation.type === 'update')
-  )), false);
+    && operation.type === 'set'
+  )), true);
   assertOrdreProjection(operations, 'campagne-a');
   verifierVenteActive(base);
 });
@@ -6358,7 +6390,9 @@ test('une libération qui rouvre une campagne recrée sa projection', async () =
   assert.ok(campagne.saleReopenedAt.getTime() > campagne.saleClosedAt.getTime());
   assert.equal(campagne.hiddenAt, undefined);
   assert.equal(campagne.hiddenBy, undefined);
-  assert.deepEqual(projection.produitsDetail.map((ligne) => ligne.productId), ['101']);
+  assert.deepEqual(projection.produitsDetail.map((ligne) => ligne.productId), ['101', '102']);
+  assert.equal(projection.produitsDetail[0].quantiteDisponible, 1);
+  assert.equal(projection.produitsDetail[1].quantiteDisponible, 0);
   assert.equal(projection.produitsDetail.some((ligne) => ligne.quotaInitial !== undefined), false);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail.length, 2);
   assertOrdreProjection(base.historique.at(-1), 'campagne-a');
@@ -6528,7 +6562,7 @@ test('une consommation Stripe fonctionne après disparition de la projection', a
   verifierVenteActive(base);
 });
 
-test('un webhook de succès ne recrée jamais une projection', async () => {
+test('un webhook de succès reconstruit une projection vendable absente', async () => {
   const absente = creerFausseBase();
   poserCampagneFuture(absente, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 1, 0));
   poserCommandeFlash(absente, { flashCampaignId: 'campagne-a' });
@@ -6538,10 +6572,11 @@ test('un webhook de succès ne recrée jamais une projection', async () => {
   );
   await recevoirSucces(absente, {});
   assert.equal(absente.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteConsommee, 1);
-  assert.equal(absente.lireChemin('flash_sales/campagne-a'), undefined);
+  assert.equal(absente.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 4);
+  assert.equal(absente.lireChemin('flash_sales/campagne-a').produitsDetail[0].quotaInitial, undefined);
   assert.equal(absente.historique.at(-1).some((operation) => (
     operation.path === 'flash_sales/campagne-a' && operation.type === 'create'
-  )), false);
+  )), true);
 
   const presente = creerFausseBase();
   poserVenteActive(presente);
@@ -6558,7 +6593,12 @@ test('un webhook de succès ne recrée jamais une projection', async () => {
     reservationHistorique('campagne-a', 'attempt-1', 'pi_1')
   );
   await recevoirSucces(presente, {});
-  assert.deepEqual(presente.lireChemin('flash_sales/campagne-a'), projection);
+  const projectionApresSucces = presente.lireChemin('flash_sales/campagne-a');
+  assert.equal(projectionApresSucces.campaignId, projection.campaignId);
+  assert.equal(projectionApresSucces.produitsDetail[0].quantiteDisponible, 4);
+  assert.equal(projectionApresSucces.produitsDetail[0].quotaInitial, undefined);
+  assert.equal(projectionApresSucces.produitsDetail[0].quantiteReservee, undefined);
+  assert.equal(projectionApresSucces.produitsDetail[0].quantiteConsommee, undefined);
   assert.equal(presente.lireChemin('flash_sale_campaigns/campagne-a').hiddenAt, undefined);
   verifierVenteActive(presente);
 });
@@ -6661,7 +6701,11 @@ test('un paiement multi-campagnes ne supprime que les projections des campagnes 
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').saleCloseReason, 'quota');
   assert.equal(base.lireChemin('flash_sales/campagne-a'), undefined);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-b').saleClosedAt, undefined);
-  assert.deepEqual(base.lireChemin('flash_sales/campagne-b'), projectionB);
+  assert.equal(base.lireChemin('flash_sales/campagne-b').campaignId, projectionB.campaignId);
+  assert.equal(
+    base.lireChemin('flash_sales/campagne-b').produitsDetail[0].quantiteDisponible,
+    4
+  );
   assert.deepEqual(base.lireChemin('flash_sale_campaigns/campagne-c'), temoin);
   assert.deepEqual(base.lireChemin('flash_sales/campagne-c'), projectionC);
   assertOrdreProjection(operations, 'campagne-a');
@@ -7461,7 +7505,14 @@ test('une erreur avant la boucle atteint le traitement de la route', async () =>
 function gestionnaireLectureFlash(baseDb, signature, signatureSuivante) {
   const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
   const debut = source.indexOf(signature);
-  const fin = source.indexOf(signatureSuivante);
+  const finDemandee = source.indexOf(signatureSuivante);
+  const relatifSuivant = debut >= 0
+    ? source.slice(debut + signature.length).search(/\napp\./)
+    : -1;
+  const finProchaineRoute = relatifSuivant >= 0
+    ? debut + signature.length + relatifSuivant
+    : finDemandee;
+  const fin = Math.min(finDemandee, finProchaineRoute);
   assert.ok(debut > 0 && fin > debut);
   const bloc = source.slice(debut, fin);
   const finCorps = bloc.lastIndexOf('\n});');
@@ -7628,4 +7679,264 @@ test('les lectures admin ajoutent presentation sans écrire', async () => {
   assert.equal(absente.enregistrement.status, 404);
   assert.equal(absente.enregistrement.body.error, 'CAMPAGNE_INTROUVABLE');
   assert.equal(absente.enregistrement.body.campagne, undefined);
+});
+
+test('une campagne vendable sans projection est reconstruite depuis le canonique', () => {
+  const campagne = campagnePayable('campagne-a', ligneCompteur('101', '50ml', 99, 3, 1, 0));
+  const etat = preparerEtatProjection({
+    campaignId: 'campagne-a',
+    existe: false,
+    campagne,
+    produitsDetail: campagne.produitsDetail,
+    maintenantMs: INSTANT_RESERVATION,
+    mode: 'reserver',
+  });
+  assert.equal(etat.effet, 'creer');
+  assert.equal(etat.projection.produitsDetail[0].quantiteDisponible, 2);
+  assert.equal(etat.projection.produitsDetail[0].quotaInitial, undefined);
+  assert.equal(etat.projection.produitsDetail[0].quantiteReservee, undefined);
+  assert.equal(etat.projection.produitsDetail[0].quantiteConsommee, undefined);
+});
+
+test('une campagne expiree sans projection n est pas republiee', () => {
+  const campagne = {
+    ...campagnePayable('campagne-a', ligneCompteur('101', '50ml', 99, 3, 0, 0)),
+    endTimestamp: INSTANT_RESERVATION - 1,
+  };
+  const etat = preparerEtatProjection({
+    campaignId: 'campagne-a',
+    existe: false,
+    campagne,
+    produitsDetail: campagne.produitsDetail,
+    maintenantMs: INSTANT_RESERVATION,
+    mode: 'consommer',
+  });
+  assert.equal(etat.effet, null);
+});
+
+test('une campagne expiree avec projection residuelle est retiree sans recreation', () => {
+  const campagne = {
+    ...campagnePayable('campagne-a', ligneCompteur('101', '50ml', 99, 3, 0, 0)),
+    endTimestamp: INSTANT_RESERVATION - 1,
+  };
+  const etat = preparerEtatProjection({
+    campaignId: 'campagne-a',
+    existe: true,
+    campagne,
+    produitsDetail: campagne.produitsDetail,
+    maintenantMs: INSTANT_RESERVATION,
+    mode: 'consommer',
+  });
+  assert.equal(etat.effet, 'retirer');
+});
+
+test('une projection existante sans quantiteDisponible est actualisee', () => {
+  const campagne = campagnePayable('campagne-a', ligneCompteur('101', '50ml', 99, 3, 0, 0));
+  const etat = preparerEtatProjection({
+    campaignId: 'campagne-a',
+    existe: true,
+    campagne,
+    produitsDetail: campagne.produitsDetail,
+    maintenantMs: INSTANT_RESERVATION,
+    mode: 'reserver',
+  });
+  assert.equal(etat.effet, 'actualiser');
+  assert.equal(etat.projection.produitsDetail[0].quantiteDisponible, 3);
+});
+
+test('une reservation recree la projection absente et baisse le reste', async () => {
+  const base = creerFausseBase();
+  poserVenteActive(base);
+  poserCampagne(base, 'campagne-a', ligneCompteur('101', '50ml', 99, 3, 0, 0));
+  const resultat = await appliquerReservationFlash(base, {
+    flash: {
+      campaignId: 'campagne-a',
+      lignes: [ligneVendue('101', '50ml', 9900)],
+    },
+  });
+  assert.equal(resultat.ok, true);
+  assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 1);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 2);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quotaInitial, undefined);
+});
+
+test('deux contenances restent independantes apres reservation', async () => {
+  const base = creerFausseBase();
+  poserVenteActive(base);
+  base.poser('flash_sale_campaigns/campagne-a', campagneDeuxLignes(
+    'campagne-a',
+    ligneCompteur('101', '50ml', 99, 3, 0, 0),
+    ligneCompteur('101', '100ml', 120, 1, 0, 0)
+  ));
+  const resultat = await appliquerReservationFlash(base, {
+    flash: {
+      campaignId: 'campagne-a',
+      lignes: [ligneVendue('101', '50ml', 9900, 2)],
+    },
+  });
+  const projection = base.lireChemin('flash_sales/campagne-a');
+  assert.equal(resultat.ok, true);
+  assert.equal(projection.produitsDetail[0].quantiteDisponible, 1);
+  assert.equal(projection.produitsDetail[1].quantiteDisponible, 1);
+});
+
+test('la migration de projections est idempotente et ignore les campagnes expirees', async () => {
+  const base = creerFausseBase();
+  poserCampagne(base, 'campagne-a', ligneCompteur('101', '50ml', 99, 4, 1, 0));
+  base.poser('flash_sales/campagne-a', {
+    campaignId: 'campagne-a',
+    endTimestamp: INSTANT_RESERVATION + 3_600_000,
+    produitsDetail: [{ productId: '101', contenance: '50ml', prixFlash: 99, flashId: null }],
+  });
+  base.poser('flash_sale_campaigns/campagne-expiree', {
+    ...campagnePayable('campagne-expiree', ligneCompteur('102', '30ml', 79, 2, 0, 0)),
+    endTimestamp: INSTANT_RESERVATION - 1,
+  });
+  const reservationsAvant = structuredClone(base.lireChemin('flash_sale_reservations') || null);
+  const premier = await reconcilierProjectionsPubliques({
+    db: base.db,
+    adminUid: ADMIN,
+    maintenantMs: INSTANT_RESERVATION,
+  });
+  assert.equal(premier.actualisees, 1);
+  assert.equal(premier.creees, 0);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 3);
+  assert.equal(base.lireChemin('flash_sales/campagne-expiree'), undefined);
+  assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 1);
+
+  const second = await reconcilierProjectionsPubliques({
+    db: base.db,
+    adminUid: ADMIN,
+    maintenantMs: INSTANT_RESERVATION,
+  });
+  assert.equal(second.inchangees, 1);
+  assert.equal(second.actualisees, 0);
+  assert.equal(second.creees, 0);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 3);
+  assert.deepEqual(base.lireChemin('flash_sale_reservations') || null, reservationsAvant);
+});
+
+test('la migration recree une projection vendable absente', async () => {
+  const base = creerFausseBase();
+  poserCampagne(base, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 0, 0));
+  const resultat = await reconcilierProjectionsPubliques({
+    db: base.db,
+    adminUid: ADMIN,
+    maintenantMs: INSTANT_RESERVATION,
+  });
+  assert.equal(resultat.creees, 1);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 5);
+});
+
+test('une projection deja a jour reste inchangee apres migration', async () => {
+  const base = creerFausseBase();
+  const campagne = campagnePayable('campagne-a', ligneCompteur('101', '50ml', 99, 4, 1, 0));
+  poserCampagne(base, 'campagne-a', ligneCompteur('101', '50ml', 99, 4, 1, 0));
+  base.poser('flash_sales/campagne-a', construireProjectionActiveSale(campagne));
+  const avant = structuredClone(base.lireChemin('flash_sales/campagne-a'));
+  const resultat = await reconcilierProjectionsPubliques({
+    db: base.db,
+    adminUid: ADMIN,
+    maintenantMs: INSTANT_RESERVATION,
+  });
+  assert.equal(resultat.inchangees, 1);
+  assert.equal(resultat.actualisees, 0);
+  assert.equal(resultat.creees, 0);
+  assert.deepEqual(base.lireChemin('flash_sales/campagne-a'), avant);
+});
+
+test('la reservation, la consommation et la liberation mettent a jour le reste public', async () => {
+  const reservation = creerFausseBase();
+  poserVenteActive(reservation);
+  poserCampagne(reservation, 'campagne-a', ligneCompteur('101', '50ml', 99, 3, 0, 0));
+  reservation.poser('flash_sales/campagne-a', construireProjectionActiveSale(
+    campagnePayable('campagne-a', ligneCompteur('101', '50ml', 99, 3, 0, 0))
+  ));
+  const reservee = await appliquerReservationFlash(reservation, {
+    flash: {
+      campaignId: 'campagne-a',
+      lignes: [ligneVendue('101', '50ml', 9900)],
+    },
+  });
+  assert.equal(reservee.ok, true);
+  assert.equal(reservation.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 1);
+  assert.equal(reservation.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 2);
+
+  const consommation = creerFausseBase();
+  poserVenteActive(consommation);
+  poserCampagneFuture(consommation, 'campagne-a', ligneCompteur('101', '50ml', 99, 3, 1, 0));
+  consommation.poser('flash_sales/campagne-a', {
+    campaignId: 'campagne-a',
+    endTimestamp: Date.now() + 3_600_000,
+    produitsDetail: [{
+      productId: '101',
+      contenance: '50ml',
+      prixFlash: 99,
+      flashId: null,
+      quantiteDisponible: 2,
+    }],
+  });
+  poserCommandeFlash(consommation, { flashCampaignId: 'campagne-a' });
+  consommation.poser(
+    'flash_sale_reservations/attempt-1',
+    reservationHistorique('campagne-a', 'attempt-1', 'pi_1')
+  );
+  await recevoirSucces(consommation, {});
+  assert.equal(consommation.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 0);
+  assert.equal(consommation.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteConsommee, 1);
+  assert.equal(consommation.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 2);
+
+  const liberation = creerFausseBase();
+  poserVenteActive(liberation);
+  poserCampagne(liberation, 'campagne-a', ligneCompteur('101', '50ml', 99, 3, 1, 0));
+  liberation.poser('flash_sales/campagne-a', {
+    campaignId: 'campagne-a',
+    endTimestamp: INSTANT_RESERVATION + 3_600_000,
+    produitsDetail: [{
+      productId: '101',
+      contenance: '50ml',
+      prixFlash: 99,
+      flashId: null,
+      quantiteDisponible: 2,
+    }],
+  });
+  liberation.poser(
+    'flash_sale_reservations/attempt-ancien',
+    reservationHistorique('campagne-a', 'attempt-ancien', 'pi_ancien')
+  );
+  const liberee = await appliquerReservationFlash(liberation, {
+    flash: null,
+    annulationConfirmee: true,
+    paymentIntentAnnuleId: 'pi_ancien',
+    previousAttempt: { attemptId: 'attempt-ancien', flashCampaignId: 'campagne-a' },
+  });
+  assert.equal(liberee.ok, true);
+  assert.equal(liberation.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 0);
+  assert.equal(liberation.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 3);
+});
+
+test('le PaymentIntent existant est reutilise avant toute nouvelle reservation', () => {
+  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const reuse = source.indexOf('Réutilisation du PaymentIntent existant');
+  const reservationTx = source.indexOf('// 1. Réserver la commande AVANT tout appel à Stripe.');
+  const stripe = source.indexOf('paymentIntent = await creerPaymentIntentStripe');
+  assert.ok(reuse > 0 && reservationTx > reuse && stripe > reservationTx);
+  const blocReuse = source.slice(reuse, reservationTx);
+  assert.equal(blocReuse.includes('return res.json({'), true);
+  assert.equal(blocReuse.includes('clientSecret: ancienIntent.client_secret'), true);
+  assert.equal(blocReuse.includes('ecrireReservationFlash'), false);
+});
+
+test('le refus de reservation avant Stripe confirme paymentIntentCreated false', () => {
+  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const debutReservation = source.indexOf('if (!reservation.ok)');
+  const debutStripe = source.indexOf('paymentIntent = await creerPaymentIntentStripe');
+  assert.ok(debutReservation > 0 && debutStripe > debutReservation);
+  const bloc = source.slice(debutReservation, debutStripe);
+  assert.equal(bloc.includes('paymentIntentCreated: false'), true);
+  const apresStripe = source.slice(debutStripe);
+  assert.equal(apresStripe.includes('paymentIntentCreated: false'), false);
+  const reuse = source.indexOf('Réutilisation du PaymentIntent existant');
+  const reservationTx = source.indexOf('// 1. Réserver la commande AVANT tout appel à Stripe.');
+  assert.ok(reuse > 0 && reservationTx > reuse);
 });

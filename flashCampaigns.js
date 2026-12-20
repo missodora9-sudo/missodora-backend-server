@@ -183,15 +183,13 @@ function construireProjectionActiveSale(campagne) {
   }
 
   const produitsDetail = (Array.isArray(campagne.produitsDetail) ? campagne.produitsDetail : [])
-    .filter((ligne) => {
-      const disponible = quantiteDisponibleSiCoherente(ligne);
-      return disponible !== null && disponible > 0;
-    })
+    .filter((ligne) => quantiteDisponibleSiCoherente(ligne) !== null)
     .map((ligne) => ({
       productId: ligne.productId,
       contenance: ligne.contenance,
       prixFlash: ligne.prixFlash,
       flashId: typeof ligne.flashId === 'string' ? ligne.flashId : null,
+      quantiteDisponible: quantiteDisponibleSiCoherente(ligne),
     }));
 
   return {
@@ -493,11 +491,11 @@ function effetProjectionBoutique({
 
   if (mode === 'consommer') {
     if (expiree || cloturee || epuisee) return { action: 'retirer' };
-    return null;
+    return { action: 'actualiser' };
   }
   if (rouverte && !expiree) return { action: 'creer' };
   if (cloturee || expiree || epuisee) return { action: 'retirer' };
-  return null;
+  return { action: 'actualiser' };
 }
 
 function preparerEtatProjection({
@@ -520,18 +518,145 @@ function preparerEtatProjection({
     mode,
   });
   if (!decision) return { existe: existe === true, effet: null };
-  if (decision.action === 'creer') {
-    return {
-      existe: existe === true,
-      effet: 'creer',
-      projection: construireProjectionActiveSale({
-        ...campagne,
-        campaignId: id,
-        produitsDetail,
-      }),
-    };
+  if (decision.action === 'retirer') {
+    if (existe === true) {
+      return { existe: true, effet: 'retirer' };
+    }
+    return { existe: false, effet: null };
   }
-  return { existe: existe === true, effet: 'retirer' };
+
+  const projection = construireProjectionActiveSale({
+    ...campagne,
+    campaignId: id,
+    produitsDetail,
+  });
+  if (decision.action === 'creer') {
+    if (existe === true) {
+      return { existe: true, effet: 'actualiser', projection };
+    }
+    return { existe: false, effet: 'creer', projection };
+  }
+  if (existe === true) {
+    return { existe: true, effet: 'actualiser', projection };
+  }
+  const vue = { ...campagne, campaignId: id, produitsDetail };
+  if (campagneVendable(vue, maintenantMs) && lignesDisponibles(vue) !== null) {
+    return { existe: false, effet: 'creer', projection };
+  }
+  return { existe: false, effet: null };
+}
+
+function projectionPubliqueIdentique(actuelle, attendue) {
+  if (!actuelle || typeof actuelle !== 'object' || Array.isArray(actuelle)) return false;
+  if (actuelle.campaignId !== attendue.campaignId) return false;
+  if (actuelle.endTimestamp !== attendue.endTimestamp) return false;
+  const lignesActuelles = Array.isArray(actuelle.produitsDetail) ? actuelle.produitsDetail : null;
+  const lignesAttendues = Array.isArray(attendue.produitsDetail) ? attendue.produitsDetail : null;
+  if (!lignesActuelles || !lignesAttendues || lignesActuelles.length !== lignesAttendues.length) {
+    return false;
+  }
+  return lignesAttendues.every((ligne, index) => {
+    const actuelleLigne = lignesActuelles[index] || {};
+    return actuelleLigne.productId === ligne.productId
+      && actuelleLigne.contenance === ligne.contenance
+      && actuelleLigne.prixFlash === ligne.prixFlash
+      && (actuelleLigne.flashId || null) === (ligne.flashId || null)
+      && actuelleLigne.quantiteDisponible === ligne.quantiteDisponible
+      && actuelleLigne.quotaInitial === undefined
+      && actuelleLigne.quantiteReservee === undefined
+      && actuelleLigne.quantiteConsommee === undefined;
+  });
+}
+
+async function reconcilierProjectionsPubliques({ db, adminUid, maintenantMs }) {
+  exigerAdminUid(adminUid);
+  const instant = maintenantMs === undefined ? Date.now() : instantSuivi(maintenantMs);
+  if (instant === null) {
+    throw erreur(400, 'DUREE_INVALIDE', 'Horodatage de réconciliation illisible.');
+  }
+
+  const snap = await db.collection('flash_sale_campaigns').get();
+  const candidates = [];
+  for (const docSnap of snap.docs) {
+    if (docSnap.id === 'active_sale') continue;
+    candidates.push(docSnap.id);
+  }
+
+  let creees = 0;
+  let actualisees = 0;
+  let inchangees = 0;
+  let ignorees = 0;
+  const erreurs = [];
+
+  for (const id of candidates) {
+    try {
+      const resultat = await db.runTransaction(async (transaction) => {
+        const campagneRef = db.collection('flash_sale_campaigns').doc(id);
+        const projectionRef = db.collection('flash_sales').doc(id);
+        const campagneSnap = await transaction.get(campagneRef);
+        const projectionSnap = await transaction.get(projectionRef);
+        if (!campagneSnap.exists) {
+          return { action: 'ignoree' };
+        }
+        const campagne = campagneSnap.data() || {};
+        if (!campagneVendable(campagne, instant) || lignesDisponibles(campagne) === null) {
+          return { action: 'ignoree' };
+        }
+        const projection = construireProjectionActiveSale({
+          ...campagne,
+          campaignId: campagne.campaignId || id,
+        });
+        if (!projectionSnap.exists) {
+          transaction.create(projectionRef, projection);
+          return { action: 'creee' };
+        }
+        if (projectionPubliqueIdentique(projectionSnap.data(), projection)) {
+          return { action: 'inchangee' };
+        }
+        transaction.set(projectionRef, projection);
+        return { action: 'actualisee' };
+      });
+      if (resultat.action === 'creee') creees += 1;
+      else if (resultat.action === 'actualisee') actualisees += 1;
+      else if (resultat.action === 'inchangee') inchangees += 1;
+      else ignorees += 1;
+    } catch (error) {
+      erreurs.push({
+        campaignId: id,
+        code: typeof error?.code === 'string' ? error.code : 'RECONCILIATION_PROJECTION_ECHOUEE',
+        message: typeof error?.message === 'string' ? error.message : 'Réconciliation de projection impossible.',
+      });
+    }
+  }
+
+  return {
+    examinees: candidates.length,
+    creees,
+    actualisees,
+    inchangees,
+    ignorees,
+    erreurs,
+    complete: erreurs.length === 0,
+  };
+}
+
+function reponseReconciliationProjections(resultat) {
+  const complete = resultat?.complete === true
+    && Array.isArray(resultat.erreurs)
+    && resultat.erreurs.length === 0;
+  return {
+    status: complete ? 200 : 207,
+    body: {
+      success: complete,
+      complete,
+      examinees: resultat.examinees,
+      creees: resultat.creees,
+      actualisees: resultat.actualisees,
+      inchangees: resultat.inchangees,
+      ignorees: resultat.ignorees,
+      erreurs: resultat.erreurs,
+    },
+  };
 }
 
 function campagneVuePourReservation(campagne, produitsDetail, maintenantMs) {
@@ -2144,6 +2269,8 @@ module.exports = {
   retirerCampagneHistorique,
   reconcilierCampagnesExpirees,
   reponseReconciliationExpiree,
+  reconcilierProjectionsPubliques,
+  reponseReconciliationProjections,
   articleRevendiqueFlash,
   centimesPrixFlash,
   verifierCampagnePayable,

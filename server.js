@@ -1000,6 +1000,8 @@ function ecrireProjectionsMouvement(transaction, db, projections) {
       transaction.delete(ref);
     } else if (etat.effet === 'creer' && etat.existe === false && etat.projection) {
       transaction.create(ref, etat.projection);
+    } else if (etat.effet === 'actualiser' && etat.existe === true && etat.projection) {
+      transaction.set(ref, etat.projection);
     }
   }
 }
@@ -4297,6 +4299,8 @@ function ecrireProjectionsReservation(transaction, db, projections) {
       transaction.delete(ref);
     } else if (etat.effet === 'creer' && etat.existe === false && etat.projection) {
       transaction.create(ref, etat.projection);
+    } else if (etat.effet === 'actualiser' && etat.existe === true && etat.projection) {
+      transaction.set(ref, etat.projection);
     }
   }
 }
@@ -5832,7 +5836,8 @@ const attemptId = crypto.randomUUID();
       if (!reservation.ok) {
         return res.status(reservation.status).json({
           error: reservation.error,
-          message: reservation.message
+          message: reservation.message,
+          paymentIntentCreated: false
         });
       }
 
@@ -7288,6 +7293,8 @@ const {
   classerCampagne,
   reconcilierCampagnesExpirees,
   reponseReconciliationExpiree,
+  reconcilierProjectionsPubliques,
+  reponseReconciliationProjections,
   reponsePublicationFlashDesactivee,
 } = require('./flashCampaigns');
 
@@ -7492,6 +7499,24 @@ app.delete('/admin/flash-sale', requireAdmin, async (req, res) => {
         : req.body?.campaignId,
     });
     return res.json({ success: true, supprimee: resultat.supprimee });
+  } catch (error) {
+    return envoyerResultatCampagne(res, error);
+  }
+});
+
+app.post('/admin/flash-campaigns/reconcile-projections', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const resultat = await reconcilierProjectionsPubliques({
+      db,
+      adminUid: req.adminUid,
+    });
+    const reponse = reponseReconciliationProjections(resultat);
+
+    return res.status(reponse.status).json(reponse.body);
   } catch (error) {
     return envoyerResultatCampagne(res, error);
   }
