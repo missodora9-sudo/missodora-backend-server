@@ -25,6 +25,7 @@ const {
   deciderLiberationFlash,
   listerCampagnes,
   lireCampagne,
+  retirerCampagneHistorique,
   reconcilierCampagnesExpirees,
   reponseReconciliationExpiree,
   reconcilierProjectionsPubliques,
@@ -5990,7 +5991,7 @@ test('une campagne publiée vendable est classée en cours', () => {
   assert.deepEqual(campagne, avant);
 });
 
-test('une campagne épuisée est classée dans l\'historique', () => {
+test('une campagne épuisée reste en cours tant que la date de fin n est pas atteinte', () => {
   const campagne = campagneClassee({
     produitsDetail: [ligneCompteur('101', '50ml', 90, 4, 0, 4)],
     saleClosedAt: new Date(INSTANT_RESERVATION - 1_000),
@@ -6000,7 +6001,7 @@ test('une campagne épuisée est classée dans l\'historique', () => {
   assert.equal(campagneEpuisee(campagne), true);
   assert.equal(campagneVendable(campagne, INSTANT_RESERVATION), false);
   assert.deepEqual(classerCampagne(campagne, INSTANT_RESERVATION), {
-    espace: 'historique',
+    espace: 'encours',
     libelle: null,
   });
 });
@@ -6075,7 +6076,7 @@ test('les campagnes avec paiements en attente portent leur libellé', () => {
   });
 
   assert.deepEqual(classerCampagne(epuisee, INSTANT_RESERVATION), {
-    espace: 'historique',
+    espace: 'encours',
     libelle: 'Épuisée – paiement(s) en attente de confirmation',
   });
   assert.deepEqual(classerCampagne(expiree, INSTANT_RESERVATION), {
@@ -6088,6 +6089,123 @@ test('les campagnes avec paiements en attente portent leur libellé', () => {
   );
   assert.equal(epuisee.presentation, undefined);
   assert.equal(expiree.presentation, undefined);
+});
+
+test('une campagne épuisée encore ouverte ne peut pas être retirée de l\'historique', async () => {
+  const base = creerFausseBase();
+  poserDocumentsProteges(base);
+  const avantProteges = documentsProteges(base);
+  const campagne = campagneClassee({
+    campaignId: 'epuisee-ouverte',
+    endTimestamp: INSTANT_RESERVATION + 3_600_000,
+    produitsDetail: [ligneCompteur('101', '50ml', 90, 4, 0, 4)],
+    saleClosedAt: new Date(INSTANT_RESERVATION - 1_000),
+    saleCloseReason: 'quota',
+  });
+  base.poser('flash_sale_campaigns/epuisee-ouverte', campagne);
+  base.poser('flash_sales/epuisee-ouverte', {
+    campaignId: 'epuisee-ouverte',
+    endTimestamp: campagne.endTimestamp,
+    produitsDetail: [{
+      productId: '101',
+      contenance: '50ml',
+      prixFlash: 90,
+      flashId: null,
+      quantiteDisponible: 0,
+    }],
+  });
+  const avantCampagne = structuredClone(base.lireChemin('flash_sale_campaigns/epuisee-ouverte'));
+  const avantProjection = structuredClone(base.lireChemin('flash_sales/epuisee-ouverte'));
+  const debut = base.historique.length;
+
+  assert.equal(campagneEpuisee(campagne), true);
+  assert.equal(campagneExpiree(campagne, INSTANT_RESERVATION), false);
+  assert.ok(campagne.endTimestamp > INSTANT_RESERVATION);
+
+  const error = await rejet(retirerCampagneHistorique({
+    db: base.db,
+    adminUid: ADMIN,
+    campaignId: 'epuisee-ouverte',
+    maintenantMs: INSTANT_RESERVATION,
+  }));
+  const apresCampagne = base.lireChemin('flash_sale_campaigns/epuisee-ouverte');
+  const journal = base.historique.slice(debut);
+
+  assert.equal(error.status, 409);
+  assert.equal(error.code, 'CAMPAGNE_NON_TERMINEE');
+  assert.equal(Object.hasOwn(apresCampagne, 'historyArchived'), false);
+  assert.equal(apresCampagne.historyArchived, undefined);
+  assert.deepEqual(apresCampagne, avantCampagne);
+  assert.deepEqual(base.lireChemin('flash_sales/epuisee-ouverte'), avantProjection);
+  assert.equal(journal.flat().some((operation) => (
+    operation.type === 'update'
+    || operation.type === 'set'
+    || operation.type === 'create'
+    || operation.type === 'delete'
+  )), false);
+  assert.deepEqual(journal.flat().map((operation) => operation.type), ['read']);
+  assertZoneProtegee(base, avantProteges);
+});
+
+test('une campagne expirée peut être retirée de l\'historique sans toucher les pièces liées', async () => {
+  const base = creerFausseBase();
+  poserDocumentsProteges(base);
+  base.poser('commandes/cmd-1', {
+    statut: 'payée',
+    marqueur: 'commande',
+    stripePaymentIntentId: 'pi_1',
+    paymentCreationAttempt: { status: 'succeeded', paymentIntentId: 'pi_1' },
+  });
+  const avantProteges = documentsProteges(base);
+  const campagne = campagneClassee({
+    campaignId: 'expiree-archive',
+    endTimestamp: INSTANT_RESERVATION,
+    produitsDetail: [ligneCompteur('101', '50ml', 90, 4, 0, 2)],
+    saleClosedAt: new Date(INSTANT_RESERVATION),
+    saleCloseReason: 'expired',
+  });
+  base.poser('flash_sale_campaigns/expiree-archive', campagne);
+  const avantCampagne = structuredClone(base.lireChemin('flash_sale_campaigns/expiree-archive'));
+  const debut = base.historique.length;
+
+  assert.equal(campagneExpiree(campagne, INSTANT_RESERVATION), true);
+  assert.equal(campagne.endTimestamp <= INSTANT_RESERVATION, true);
+
+  const resultat = await retirerCampagneHistorique({
+    db: base.db,
+    adminUid: ADMIN,
+    campaignId: 'expiree-archive',
+    maintenantMs: INSTANT_RESERVATION,
+  });
+  const apresCampagne = base.lireChemin('flash_sale_campaigns/expiree-archive');
+  const journal = base.historique.slice(debut);
+
+  assert.equal(resultat.dejaArchivee, false);
+  assert.equal(resultat.campagne.historyArchived, true);
+  assert.equal(apresCampagne.historyArchived, true);
+  assert.equal(apresCampagne.historyArchivedBy, ADMIN);
+  assert.equal(apresCampagne.historyArchivedAt instanceof Date, true);
+  assert.equal(apresCampagne.updatedAt instanceof Date, true);
+  assert.equal(apresCampagne.campaignId, 'expiree-archive');
+  assert.equal(apresCampagne.status, 'active');
+  assert.equal(apresCampagne.published, true);
+  assert.equal(apresCampagne.endTimestamp, INSTANT_RESERVATION);
+  assert.deepEqual(apresCampagne.produitsDetail, avantCampagne.produitsDetail);
+  assert.equal(apresCampagne.saleCloseReason, 'expired');
+  assert.notEqual(apresCampagne, undefined);
+  assert.deepEqual(
+    journal.flat().map((operation) => ({ type: operation.type, path: operation.path })),
+    [
+      { type: 'read', path: 'flash_sale_campaigns/expiree-archive' },
+      { type: 'update', path: 'flash_sale_campaigns/expiree-archive' },
+    ]
+  );
+  assert.equal(journal.flat().some((operation) => operation.type === 'delete'), false);
+  assert.deepEqual(base.lireChemin('commandes/cmd-1'), avantProteges.commande);
+  assert.deepEqual(base.lireChemin('flash_sale_reservations/reservation-1'), avantProteges.reservation);
+  assert.deepEqual(base.lireChemin('factures/facture-1'), avantProteges.facture);
+  assert.deepEqual(base.lireChemin('stripe_webhook_events/evt-1'), avantProteges.evenement);
+  assertZoneProtegee(base, avantProteges);
 });
 
 test('une publication dont tous les quotas sont à zéro est refusée sans écriture', async () => {
@@ -6301,7 +6419,7 @@ function campagneDeuxLignes(campaignId, ligneVisible, ligneVide, champs = {}) {
   };
 }
 
-test('une réservation qui épuise une campagne supprime sa projection', async () => {
+test('une réservation qui épuise une campagne conserve sa projection à zéro', async () => {
   const base = creerFausseBase();
   poserVenteActive(base);
   poserCampagne(base, 'campagne-a', ligneCompteur('101', '50ml', 99, 1, 0, 0));
@@ -6321,10 +6439,10 @@ test('une réservation qui épuise une campagne supprime sa projection', async (
   assert.equal(campagne.produitsDetail[0].quantiteReservee, 1);
   assert.equal(campagne.saleCloseReason, 'quota');
   assert.equal(campagne.saleClosedAt.getTime(), INSTANT_RESERVATION);
-  assert.equal(base.lireChemin('flash_sales/campagne-a'), undefined);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 0);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').campaignId, 'campagne-a');
   assert.equal(base.lireChemin('flash_sale_reservations/attempt-nouveau').status, 'reserved');
-  assert.equal(operations.some((operation) => operation.path === 'flash_sales/campagne-a' && operation.type === 'delete'), true);
+  assert.equal(operations.some((operation) => operation.path === 'flash_sales/campagne-a' && operation.type === 'delete'), false);
   assertOrdreProjection(operations, 'campagne-a');
   verifierVenteActive(base);
 });
@@ -6468,7 +6586,7 @@ test('une campagne expirée ne recrée jamais sa projection après libération',
   verifierVenteActive(echec);
 });
 
-test('une campagne épuisée définitivement perd sa projection', async () => {
+test('une campagne épuisée définitivement conserve sa projection à zéro', async () => {
   const base = creerFausseBase();
   poserVenteActive(base);
   const ouverte = ligneCompteur('101', '50ml', 99, 1, 0, 0);
@@ -6491,7 +6609,8 @@ test('une campagne épuisée définitivement perd sa projection', async () => {
   assert.equal(source.produitsDetail[0].quantiteReservee, 1);
   assert.equal(source.produitsDetail[1].quotaInitial, 1);
   assert.equal(source.saleCloseReason, 'quota');
-  assert.equal(base.lireChemin('flash_sales/campagne-a'), undefined);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 0);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[1].quantiteDisponible, 0);
   verifierVenteActive(base);
 });
 
@@ -6551,11 +6670,11 @@ test('une consommation Stripe fonctionne après disparition de la projection', a
   assert.equal(campagne.produitsDetail[0].quantiteReservee, 0);
   assert.equal(campagne.produitsDetail[0].quantiteConsommee, 1);
   assert.equal(campagne.saleReopenedAt, undefined);
-  assert.equal(base.lireChemin('flash_sales/campagne-a'), undefined);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 0);
   assert.equal(base.lireChemin('flash_sale_reservations/attempt-1').status, 'consumed');
   assert.equal(base.lireChemin('commandes/cmd-1').statut, 'payée');
   assert.equal(base.lireChemin('stripe_webhook_events/evt-1').status, 'processed');
-  assert.equal(operations.some((operation) => operation.type === 'create' && operation.path === 'flash_sales/campagne-a'), false);
+  assert.equal(operations.some((operation) => operation.type === 'create' && operation.path === 'flash_sales/campagne-a'), true);
   assert.equal(operations.some((operation) => String(operation.path || '').startsWith('factures')), false);
   assert.equal(operations.some((operation) => String(operation.path || '').startsWith('produits')), false);
   assertOrdreProjection(operations, 'campagne-a');
@@ -6699,7 +6818,7 @@ test('un paiement multi-campagnes ne supprime que les projections des campagnes 
 
   assert.equal(resultat.ok, true);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-a').saleCloseReason, 'quota');
-  assert.equal(base.lireChemin('flash_sales/campagne-a'), undefined);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 0);
   assert.equal(base.lireChemin('flash_sale_campaigns/campagne-b').saleClosedAt, undefined);
   assert.equal(base.lireChemin('flash_sales/campagne-b').campaignId, projectionB.campaignId);
   assert.equal(
@@ -6768,7 +6887,7 @@ test('flash_sales/active_sale reste strictement inchangé', async () => {
       lignes: [ligneVendue('101', '50ml', 9900)],
     },
   });
-  assert.equal(base.lireChemin('flash_sales/campagne-a'), undefined);
+  assert.equal(base.lireChemin('flash_sales/campagne-a').produitsDetail[0].quantiteDisponible, 0);
   verifierVenteActive(base);
 });
 
@@ -7635,14 +7754,14 @@ test('les lectures admin ajoutent presentation sans écrire', async () => {
   assert.equal(parId.get('vendable').presentation.libelle, null);
   assert.equal(parId.get('expiree').presentation.espace, 'historique');
   assert.equal(parId.get('expiree').presentation.libelle, null);
-  assert.equal(parId.get('epuisee').presentation.espace, 'historique');
+  assert.equal(parId.get('epuisee').presentation.espace, 'encours');
   assert.equal(parId.get('epuisee').presentation.libelle, null);
   assert.equal(parId.get('expiree-reservee').presentation.espace, 'historique');
   assert.equal(
     parId.get('expiree-reservee').presentation.libelle,
     'Expirée – paiement(s) en attente de confirmation'
   );
-  assert.equal(parId.get('epuisee-reservee').presentation.espace, 'historique');
+  assert.equal(parId.get('epuisee-reservee').presentation.espace, 'encours');
   assert.equal(
     parId.get('epuisee-reservee').presentation.libelle,
     'Épuisée – paiement(s) en attente de confirmation'

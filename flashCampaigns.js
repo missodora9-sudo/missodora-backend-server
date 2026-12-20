@@ -365,14 +365,22 @@ function classerCampagne(campagne, maintenantMs) {
     return { espace: 'encours', libelle: null };
   }
 
-  if (campagneEpuisee(campagne)) {
+  if (campagneEpuisee(campagne) && instant !== null && !campagneExpiree(campagne, instant)) {
     return {
-      espace: 'historique',
+      espace: 'encours',
       libelle: quantiteReserveePositive(campagne) ? LIBELLE_EPUISEE_ATTENTE : null,
     };
   }
 
   return { espace: 'historique', libelle: null };
+}
+
+function campagneVisibleBoutique(campagne, maintenantMs) {
+  const instant = instantSuivi(maintenantMs);
+  if (instant === null) return false;
+  if (!campagnePublieeActive(campagne)) return false;
+  if (campagneExpiree(campagne, instant)) return false;
+  return lignesDisponibles(campagne) !== null;
 }
 
 function reouvertureValable(campagne, maintenantMs) {
@@ -467,7 +475,7 @@ function effetProjectionBoutique({
   produitsDetail,
   suivi,
   maintenantMs,
-  mode,
+  mode: _mode,
 }) {
   const id = typeof campaignId === 'string' ? campaignId.trim() : '';
   if (!id || id === 'active_sale') return null;
@@ -487,14 +495,14 @@ function effetProjectionBoutique({
     && (suiviObjet.saleCloseReason === 'quota' || suiviObjet.saleCloseReason === 'expired')
   );
   const expiree = instant !== null && campagneExpiree(vue, instant);
-  const epuisee = campagneEpuisee(vue);
+  const clotureExpiree = Boolean(
+    cloturee && suiviObjet && suiviObjet.saleCloseReason === 'expired'
+  );
 
-  if (mode === 'consommer') {
-    if (expiree || cloturee || epuisee) return { action: 'retirer' };
-    return { action: 'actualiser' };
+  if (expiree || clotureExpiree || !campagnePublieeActive(vue)) {
+    return { action: 'retirer' };
   }
-  if (rouverte && !expiree) return { action: 'creer' };
-  if (cloturee || expiree || epuisee) return { action: 'retirer' };
+  if (rouverte) return { action: 'creer' };
   return { action: 'actualiser' };
 }
 
@@ -540,7 +548,7 @@ function preparerEtatProjection({
     return { existe: true, effet: 'actualiser', projection };
   }
   const vue = { ...campagne, campaignId: id, produitsDetail };
-  if (campagneVendable(vue, maintenantMs) && lignesDisponibles(vue) !== null) {
+  if (campagneVisibleBoutique(vue, maintenantMs)) {
     return { existe: false, effet: 'creer', projection };
   }
   return { existe: false, effet: null };
@@ -599,7 +607,7 @@ async function reconcilierProjectionsPubliques({ db, adminUid, maintenantMs }) {
           return { action: 'ignoree' };
         }
         const campagne = campagneSnap.data() || {};
-        if (!campagneVendable(campagne, instant) || lignesDisponibles(campagne) === null) {
+        if (!campagneVisibleBoutique(campagne, instant)) {
           return { action: 'ignoree' };
         }
         const projection = construireProjectionActiveSale({
@@ -1020,12 +1028,7 @@ function campagneTermineePourHistorique(campagne, maintenantMs) {
     return true;
   }
 
-  if (quantiteReserveePositive(campagne) || reouvertureValable(campagne, instant)) {
-    return false;
-  }
-
-  return classerCampagne(campagne, instant).espace === 'historique'
-    && campagneEpuisee(campagne);
+  return false;
 }
 
 function motifRefusRetraitHistorique(campagne, maintenantMs) {
@@ -2251,6 +2254,7 @@ module.exports = {
   campagneExpiree,
   campagneEpuisee,
   campagneVendable,
+  campagneVisibleBoutique,
   classerCampagne,
   reouvertureValable,
   deciderClotureOuReouverture,
