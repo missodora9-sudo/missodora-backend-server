@@ -3881,6 +3881,7 @@ test('le webhook d’annulation libère une réservation historique et une rése
   assert.equal(historique.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
   assert.equal(historique.lireChemin('flash_sale_reservations/attempt-1').groupes, undefined);
   assert.equal(historique.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'canceled');
+  assert.equal(historique.lireChemin('commandes/cmd-1').statut, 'en_attente');
   assert.equal(historique.lireChemin('stripe_webhook_events/evt-1').status, 'processed');
   operationsSansLectureApresEcriture(historique.historique.at(-1));
 
@@ -4063,7 +4064,7 @@ test('une annulation refuse une réservation consommée, un autre PaymentIntent,
   assert.equal(montant.lireChemin('flash_sale_reservations/attempt-1').status, 'reserved');
   assert.equal(
     montant.lireChemin('stripe_webhook_events/evt-1').reason,
-    'Montant de l’événement différent du PaymentIntent'
+    'Montant ou devise incorrect'
   );
 
   const devise = creerFausseBase();
@@ -4089,7 +4090,7 @@ test('une annulation refuse une réservation consommée, un autre PaymentIntent,
   assert.equal(devise.lireChemin('flash_sale_reservations/attempt-1').status, 'reserved');
   assert.equal(
     devise.lireChemin('stripe_webhook_events/evt-1').reason,
-    'Montant ou devise du PaymentIntent incorrect'
+    'Montant ou devise incorrect'
   );
 });
 
@@ -4173,6 +4174,140 @@ test('une annulation déjà libérée, dupliquée ou payée ne décrémente pas 
     payee.lireChemin('stripe_webhook_events/evt-1').reason,
     'Annulation refusée : paiement déjà confirmé'
   );
+});
+
+test('une annulation confirmée laisse la commande payable et refuse une annulation tardive', async () => {
+  const confirmee = creerFausseBase();
+  poserCampagne(confirmee, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 1, 0));
+  poserCommandeFlash(confirmee, { flashCampaignId: 'campagne-a' });
+  confirmee.poser('flash_sale_reservations/attempt-1', {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-1',
+    currency: 'eur',
+    status: 'reserved',
+    montantCents: 17800,
+    campaignId: 'campagne-a',
+    paymentIntentId: 'pi_1',
+    lignes: [ligneVendue('101', '50ml', 9900)],
+  });
+  await recevoirAnnulation(confirmee, {});
+  assert.equal(confirmee.lireChemin('commandes/cmd-1').statut, 'en_attente');
+  assert.equal(confirmee.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'canceled');
+  assert.equal(confirmee.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+
+  await recevoirAnnulation(confirmee, { eventId: 'evt-1' });
+  assert.equal(confirmee.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'canceled');
+  assert.equal(
+    confirmee.historique.at(-1).some((operation) => operation.type !== 'read'),
+    false
+  );
+
+  for (const statut of ['expédiée', 'expediee', 'livrée', 'livree', 'payee']) {
+    const tardive = creerFausseBase();
+    poserCampagne(tardive, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 1, 0));
+    tardive.poser('commandes/cmd-1', {
+      userId: 'client-1',
+      statut,
+      stripePaymentIntentId: 'pi_1',
+      paymentCreationAttempt: {
+        attemptId: 'attempt-1',
+        status: 'created',
+        amountCents: 17800,
+        paymentIntentId: 'pi_1',
+        flashCampaignId: 'campagne-a',
+      },
+    });
+    tardive.poser('flash_sale_reservations/attempt-1', {
+      uid: 'client-1',
+      commandeId: 'cmd-1',
+      attemptId: 'attempt-1',
+      currency: 'eur',
+      status: 'reserved',
+      montantCents: 17800,
+      campaignId: 'campagne-a',
+      paymentIntentId: 'pi_1',
+      lignes: [ligneVendue('101', '50ml', 9900)],
+    });
+    await recevoirAnnulation(tardive, {});
+    assert.equal(tardive.lireChemin('commandes/cmd-1').statut, statut);
+    assert.equal(tardive.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'created');
+    assert.equal(tardive.lireChemin('flash_sale_reservations/attempt-1').status, 'reserved');
+    assert.equal(
+      tardive.lireChemin('stripe_webhook_events/evt-1').reason,
+      'Annulation refusée : paiement déjà confirmé'
+    );
+  }
+});
+
+test('un événement rejected est réévalué seulement si la tentative actuelle correspond', async () => {
+  const reparable = creerFausseBase();
+  poserCampagne(reparable, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 1, 0));
+  poserCommandeFlash(reparable, { flashCampaignId: 'campagne-a' });
+  reparable.poser('flash_sale_reservations/attempt-1', {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-1',
+    currency: 'eur',
+    status: 'reserved',
+    montantCents: 17800,
+    campaignId: 'campagne-a',
+    paymentIntentId: 'pi_1',
+    lignes: [ligneVendue('101', '50ml', 9900)],
+  });
+  reparable.poser('stripe_webhook_events/evt-1', {
+    status: 'rejected',
+    reason: 'Commande introuvable lors de l’annulation',
+    createdAt: new Date(),
+  });
+  await recevoirAnnulation(reparable, {});
+  assert.equal(reparable.lireChemin('commandes/cmd-1').statut, 'en_attente');
+  assert.equal(reparable.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'canceled');
+  assert.equal(reparable.lireChemin('flash_sale_reservations/attempt-1').status, 'released');
+  assert.equal(reparable.lireChemin('stripe_webhook_events/evt-1').status, 'processed');
+
+  const remplacee = creerFausseBase();
+  poserCampagne(remplacee, 'campagne-a', ligneCompteur('101', '50ml', 99, 5, 1, 0));
+  remplacee.poser('commandes/cmd-1', {
+    userId: 'client-1',
+    statut: 'en_attente',
+    stripePaymentIntentId: 'pi_2',
+    paymentCreationAttempt: {
+      attemptId: 'attempt-2',
+      status: 'created',
+      amountCents: 17800,
+      paymentIntentId: 'pi_2',
+      flashCampaignId: 'campagne-a',
+    },
+  });
+  remplacee.poser('flash_sale_reservations/attempt-2', {
+    uid: 'client-1',
+    commandeId: 'cmd-1',
+    attemptId: 'attempt-2',
+    currency: 'eur',
+    status: 'reserved',
+    montantCents: 17800,
+    campaignId: 'campagne-a',
+    paymentIntentId: 'pi_2',
+    lignes: [ligneVendue('101', '50ml', 9900)],
+  });
+  remplacee.poser('stripe_webhook_events/evt-ancien', {
+    status: 'rejected',
+    reason: 'Tentative incorrecte lors de l’annulation',
+    attemptId: 'attempt-1',
+    paymentIntentId: 'pi_1',
+    createdAt: new Date(),
+  });
+  await recevoirAnnulation(remplacee, {
+    eventId: 'evt-ancien',
+    attemptId: 'attempt-1',
+    paymentIntent: intentAnnulation('attempt-1'),
+  });
+  assert.equal(remplacee.lireChemin('commandes/cmd-1').paymentCreationAttempt.attemptId, 'attempt-2');
+  assert.equal(remplacee.lireChemin('commandes/cmd-1').paymentCreationAttempt.status, 'created');
+  assert.equal(remplacee.lireChemin('flash_sale_reservations/attempt-2').status, 'reserved');
+  assert.equal(remplacee.lireChemin('flash_sale_campaigns/campagne-a').produitsDetail[0].quantiteReservee, 1);
+  assert.equal(remplacee.lireChemin('stripe_webhook_events/evt-ancien').status, 'rejected');
 });
 
 function chargerAbsenceCreationStripe() {

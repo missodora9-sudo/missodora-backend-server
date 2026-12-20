@@ -466,6 +466,7 @@ function scenarioStripe(req) {
     'lecture-uid-incorrect',
     'lecture-commande-incorrecte',
     'lecture-attempt-incorrect',
+    'lecture-montant-incorrect',
     'lecture-indisponible',
     'lecture-timeout',
     'conflit-already-exists',
@@ -553,6 +554,7 @@ function vuePaymentIntentSimule(intent, scenario) {
   else if (scenario === 'lecture-uid-incorrect') copie.metadata.uid = 'intrus';
   else if (scenario === 'lecture-commande-incorrecte') copie.metadata.commandeId = 'autre-commande';
   else if (scenario === 'lecture-attempt-incorrect') copie.metadata.attemptId = 'tentative-etrangere';
+  else if (scenario === 'lecture-montant-incorrect') copie.amount = 1;
   return copie;
 }
 
@@ -1514,6 +1516,69 @@ function ecrireLiberationFlashAnnulation({
   }
 }
 
+function statutCommandeNormalise(statut) {
+  return String(statut || '').trim().toLowerCase();
+}
+
+function commandeProtegeeContreAnnulation(statut) {
+  return [
+    'payée',
+    'payee',
+    'expédiée',
+    'expediee',
+    'livrée',
+    'livree',
+  ].includes(statutCommandeNormalise(statut));
+}
+
+function montantAnnulationCoherent(commande, tentative, paymentIntent) {
+  const montantTentative = Number(tentative?.amountCents);
+  const montantIntent = Number(paymentIntent?.amount);
+  if (
+    !Number.isSafeInteger(montantTentative)
+    || montantTentative <= 0
+    || montantIntent !== montantTentative
+    || paymentIntent?.currency !== 'eur'
+  ) {
+    return false;
+  }
+  if (
+    commande?.montantRecalcule !== undefined
+    && commande?.montantRecalcule !== null
+    && commande?.montantRecalcule !== ''
+  ) {
+    const montantCommande = Number(commande.montantRecalcule);
+    if (!Number.isSafeInteger(montantCommande) || montantCommande !== montantTentative) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function identiteAnnulationActuelle({
+  commande,
+  tentative,
+  uid,
+  commandeId,
+  attemptId,
+  paymentIntent,
+}) {
+  if (!commande || !tentative || !paymentIntent?.id) return false;
+  if (String(commande.userId || '') !== uid) return false;
+  if (!attemptId || String(tentative.attemptId || '') !== attemptId) return false;
+  if (String(tentative.paymentIntentId || '') !== paymentIntent.id) return false;
+  if (
+    commande.stripePaymentIntentId
+    && String(commande.stripePaymentIntentId) !== paymentIntent.id
+  ) {
+    return false;
+  }
+  if (String(paymentIntent.metadata?.uid || '') !== uid) return false;
+  if (String(paymentIntent.metadata?.commandeId || '') !== commandeId) return false;
+  if (String(paymentIntent.metadata?.attemptId || '') !== attemptId) return false;
+  return true;
+}
+
 async function transactionPaymentIntentCanceled({
   transaction,
   db,
@@ -1525,76 +1590,118 @@ async function transactionPaymentIntentCanceled({
   attemptId,
   verificationFlash,
 }) {
-  const rejeterEvenement = (transactionCourante, reason) => {
-    transactionCourante.create(eventRef, {
+  const ecrireEvenement = (eventSnap, donnees) => {
+    if (eventSnap.exists) {
+      transaction.update(eventRef, {
+        ...donnees,
+        updatedAt: new Date(),
+      });
+      return;
+    }
+    transaction.create(eventRef, donnees);
+  };
+
+  const rejeterEvenement = (eventSnap, reason, extra = {}) => {
+    ecrireEvenement(eventSnap, {
       status: 'rejected',
       reason,
       commandeId,
       attemptId,
       paymentIntentId: paymentIntent.id,
-      createdAt: new Date(),
+      createdAt: eventSnap.exists
+        ? (eventSnap.data()?.createdAt || new Date())
+        : new Date(),
+      ...extra,
     });
   };
 
   const eventSnap = await transaction.get(eventRef);
-  if (eventSnap.exists) {
-    return { duplicate: true };
+  const statutEvenement = eventSnap.exists
+    ? String(eventSnap.data()?.status || '')
+    : '';
+  if (statutEvenement === 'processed' || statutEvenement === 'already_paid') {
+    return { duplicate: true, issue: 'duplicate' };
+  }
+  if (eventSnap.exists && statutEvenement !== 'rejected') {
+    return { duplicate: true, issue: 'duplicate' };
   }
 
   const commandeSnap = await transaction.get(commandeRef);
   if (!commandeSnap.exists) {
-    transaction.create(eventRef, {
-      status: 'rejected',
+    return {
+      released: false,
+      rejected: true,
+      reparable: true,
       reason: 'Commande introuvable lors de l’annulation',
-      createdAt: new Date(),
-    });
-    return { released: false };
+    };
   }
 
   const commande = commandeSnap.data();
-  if (String(commande.userId || '') !== uid) {
-    transaction.create(eventRef, {
-      status: 'rejected',
-      reason: 'Propriétaire incorrect lors de l’annulation',
+  const tentative = commande.paymentCreationAttempt || null;
+
+  if (eventSnap.exists && statutEvenement === 'rejected') {
+    const identiteEncoreValide = identiteAnnulationActuelle({
+      commande,
+      tentative,
+      uid,
       commandeId,
-      createdAt: new Date(),
+      attemptId,
+      paymentIntent,
     });
-    return { released: false };
+    if (!identiteEncoreValide) {
+      return {
+        released: false,
+        rejected: true,
+        definitif: true,
+        reason: 'Rejet définitif : identité actuelle différente',
+      };
+    }
   }
 
-  const tentative = commande.paymentCreationAttempt || null;
+  if (String(commande.userId || '') !== uid) {
+    rejeterEvenement(eventSnap, 'Propriétaire incorrect lors de l’annulation');
+    return { released: false, rejected: true, definitif: true };
+  }
+
   if (
-    commande.statut === 'payée'
+    commandeProtegeeContreAnnulation(commande.statut)
     || String(tentative?.status || '') === 'succeeded'
   ) {
-    transaction.create(eventRef, {
-      status: 'rejected',
-      reason: 'Annulation refusée : paiement déjà confirmé',
-      commandeId,
-      attemptId,
-      paymentIntentId: paymentIntent.id,
-      createdAt: new Date(),
-    });
-    return { released: false, alreadyPaid: true };
+    rejeterEvenement(eventSnap, 'Annulation refusée : paiement déjà confirmé');
+    return { released: false, alreadyPaid: true, rejected: true, definitif: true };
+  }
+
+  if (!attemptId || !tentative || String(tentative.attemptId || '') !== attemptId) {
+    rejeterEvenement(eventSnap, 'Tentative incorrecte lors de l’annulation');
+    return { released: false, rejected: true, definitif: true };
+  }
+
+  if (!tentative.paymentIntentId) {
+    return {
+      released: false,
+      rejected: true,
+      reparable: true,
+      reason: 'PaymentIntent de la tentative pas encore enregistré',
+    };
   }
 
   if (
-    !attemptId
-    || !tentative
-    || String(tentative.attemptId || '') !== attemptId
+    String(tentative.paymentIntentId) !== paymentIntent.id
     || (
-      tentative.paymentIntentId
-      && String(tentative.paymentIntentId) !== paymentIntent.id
+      commande.stripePaymentIntentId
+      && String(commande.stripePaymentIntentId) !== paymentIntent.id
     )
+    || String(paymentIntent.metadata?.uid || '') !== uid
+    || String(paymentIntent.metadata?.commandeId || '') !== commandeId
+    || String(paymentIntent.metadata?.attemptId || '') !== attemptId
   ) {
-    transaction.create(eventRef, {
-      status: 'rejected',
-      reason: 'Tentative incorrecte lors de l’annulation',
-      commandeId,
-      attemptId,
-      createdAt: new Date(),
-    });
-    return { released: false };
+    rejeterEvenement(eventSnap, 'Tentative incorrecte lors de l’annulation');
+    return { released: false, rejected: true, definitif: true };
+  }
+
+  if (!montantAnnulationCoherent(commande, tentative, paymentIntent)) {
+    rejeterEvenement(eventSnap, 'Montant ou devise incorrect');
+    return { released: false, rejected: true, definitif: true };
   }
 
   const codePromo = String(
@@ -1639,10 +1746,10 @@ async function transactionPaymentIntentCanceled({
     });
     if (!planFlash.ok || !verificationFlash.intent?.id) {
       rejeterEvenement(
-        transaction,
+        eventSnap,
         planFlash.ok ? 'Plan de libération flash incomplet.' : planFlash.reason
       );
-      return { released: false };
+      return { released: false, rejected: true, definitif: true };
     }
   }
 
@@ -1679,7 +1786,7 @@ async function transactionPaymentIntentCanceled({
     updatedAt: new Date(),
   });
 
-  transaction.create(eventRef, {
+  ecrireEvenement(eventSnap, {
     status: 'processed',
     type: 'payment_intent.canceled',
     commandeId,
@@ -1687,10 +1794,12 @@ async function transactionPaymentIntentCanceled({
     attemptId,
     paymentIntentId: paymentIntent.id,
     promoReservationReleased: reservationCorrespond,
-    createdAt: new Date(),
+    createdAt: eventSnap.exists
+      ? (eventSnap.data()?.createdAt || new Date())
+      : new Date(),
   });
 
-  return { released: reservationCorrespond };
+  return { released: reservationCorrespond, processed: true, issue: 'processed' };
 }
 
 async function transactionEchecCreationStripe({
@@ -1925,6 +2034,7 @@ async function transactionFinaliserCreationPaymentIntent({
   detailFacturation,
   reductionPromo,
   autoriserTentativeCreated = false,
+  remplacementApresAnnulation = null,
 }) {
   const snap = await transaction.get(commandeRef);
   if (!snap.exists) return { ok: false };
@@ -1944,7 +2054,23 @@ async function transactionFinaliserCreationPaymentIntent({
     latest.stripePaymentIntentId
     && String(latest.stripePaymentIntentId) !== paymentIntent.id
   ) {
-    return { ok: false, code: 'PAYMENT_INTENT_COMMANDE_DIFFERENT' };
+    const ancienPaymentIntentId = String(remplacementApresAnnulation?.ancienPaymentIntentId || '');
+    const ancienAttemptId = String(remplacementApresAnnulation?.ancienAttemptId || '');
+    const remplacementAutorise = Boolean(
+      ancienPaymentIntentId
+      && ancienAttemptId
+      && String(latest.stripePaymentIntentId) === ancienPaymentIntentId
+      && String(latest.previousStripePaymentIntentId || '') === ancienPaymentIntentId
+      && String(latest.previousPaymentAttemptId || '') === ancienAttemptId
+      && String(attempt.attemptId || '') === String(attemptId)
+      && String(attempt.attemptId || '') !== ancienAttemptId
+      && String(paymentIntent.id) !== ancienPaymentIntentId
+      && ['creating', 'uncertain'].includes(String(attempt.status || ''))
+      && !attempt.paymentIntentId
+    );
+    if (!remplacementAutorise) {
+      return { ok: false, code: 'PAYMENT_INTENT_COMMANDE_DIFFERENT' };
+    }
   }
 
   const listeFlash = Array.isArray(attempt.flashCampaignIds)
@@ -2233,7 +2359,12 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
         if (error?.verificationTemporaire) throw error;
         if (!conflitTransactionIndetermine(error)) throw error;
         const snap = await eventRef.get();
-        if (snap.exists) return { duplicate: true };
+        if (snap.exists) {
+          const statutEvenement = String(snap.data()?.status || '');
+          if (statutEvenement === 'processed' || statutEvenement === 'already_paid') {
+            return { duplicate: true, issue: 'duplicate' };
+          }
+        }
         const attente = new Error('Verification du paiement en attente');
         attente.verificationTemporaire = true;
         throw attente;
@@ -2290,9 +2421,19 @@ app.post('/webhook/stripe', express.raw({ type: 'application/json' }), async (re
         resultatAnnulation
       );
 
+      if (!resultatAnnulation || resultatAnnulation.reparable) {
+        return res.status(503).send('Verification du paiement en attente');
+      }
+
       return res.status(200).json({
         received: true,
-        canceled: true
+        canceled: resultatAnnulation.processed === true,
+        duplicate: resultatAnnulation.duplicate === true,
+        rejected: resultatAnnulation.rejected === true,
+        issue: resultatAnnulation.issue
+          || (resultatAnnulation.duplicate ? 'duplicate' : null)
+          || (resultatAnnulation.definitif ? 'rejected_definitif' : null)
+          || (resultatAnnulation.processed ? 'processed' : null),
       });
     }
 
@@ -2523,6 +2664,188 @@ app.get('/factures/:commandeId/telecharger', requireUser, async (req, res) => {
     }
   }
 });
+async function verifierAnnulationConfirmeePourSuppression({
+  uid,
+  commandeId,
+  commande,
+  scenario,
+}) {
+  const refusPending = {
+    status: 409,
+    body: {
+      error: 'Une commande est encore en attente. Veuillez la régler ou contacter MissOdora.',
+      code: 'ACCOUNT_HAS_PENDING_ORDERS',
+    },
+  };
+
+  const tentative = commande.paymentCreationAttempt || null;
+  const paymentIntentId = String(commande.stripePaymentIntentId || '');
+  const statutTentative = String(tentative?.status || '');
+  if (
+    !paymentIntentId
+    || !tentative
+    || !['canceled', 'created'].includes(statutTentative)
+    || String(tentative.paymentIntentId || '') !== paymentIntentId
+    || !String(tentative.attemptId || '')
+  ) {
+    return refusPending;
+  }
+
+  if (typeof stripe === 'undefined' || !stripe) {
+    return {
+      status: 503,
+      body: {
+        error: 'Vérification du paiement impossible. Réessayez ultérieurement.',
+        code: 'STRIPE_UNAVAILABLE',
+      },
+    };
+  }
+
+  let paymentIntent;
+  try {
+    paymentIntent = await lirePaymentIntentStripe(paymentIntentId, scenario);
+  } catch (stripeError) {
+    console.error(
+      '[ACCOUNT DELETE] Vérification Stripe impossible:',
+      stripeError.message
+    );
+    return {
+      status: 503,
+      body: {
+        error: 'Impossible de vérifier un paiement associé à une commande.',
+        code: 'PAYMENT_VERIFICATION_FAILED',
+      },
+    };
+  }
+
+  if (!paymentIntent || paymentIntent.id !== paymentIntentId) {
+    return refusPending;
+  }
+
+  const montantTentative = Number(tentative.amountCents);
+  if (
+    paymentIntent.currency !== 'eur'
+    || !Number.isSafeInteger(montantTentative)
+    || montantTentative <= 0
+    || Number(paymentIntent.amount) !== montantTentative
+    || String(paymentIntent.metadata?.uid || '') !== uid
+    || String(paymentIntent.metadata?.commandeId || '') !== commandeId
+    || String(paymentIntent.metadata?.attemptId || '') !== String(tentative.attemptId)
+  ) {
+    return {
+      status: 409,
+      body: {
+        error: 'L’annulation du paiement n’est pas confirmée pour cette commande.',
+        code: 'PAYMENT_CANCELLATION_UNCONFIRMED',
+      },
+    };
+  }
+
+  if (paymentIntent.status === 'succeeded') {
+    return {
+      status: 409,
+      body: {
+        error: 'Un paiement réussi n’est pas encore enregistré sur la commande. La suppression est bloquée.',
+        code: 'PAYMENT_SUCCEEDED_ORDER_PENDING',
+      },
+    };
+  }
+
+  if (paymentIntent.status !== 'canceled') {
+    return {
+      status: 409,
+      body: {
+        error: 'Un paiement est encore en cours ou nécessite une action. La suppression est temporairement bloquée.',
+        code: 'PAYMENT_IN_PROGRESS',
+      },
+    };
+  }
+
+  const codePromo = String(
+    commande.codePromo || tentative.codePromo || ''
+  ).trim().toUpperCase();
+  if (codePromo) {
+    const promoSnap = await db.collection('promo_codes').doc(codePromo).get();
+    const promo = promoSnap.exists ? promoSnap.data() : null;
+    if (
+      promo
+      && promo.status === 'reserved'
+      && String(promo.reservedByUid || '') === uid
+      && String(promo.reservedCommandeId || '') === commandeId
+      && String(promo.reservedAttemptId || '') === String(tentative.attemptId)
+    ) {
+      return {
+        status: 409,
+        body: {
+          error: 'Une réservation de paiement est encore active. La suppression est bloquée.',
+          code: 'PAYMENT_RESERVATION_ACTIVE',
+        },
+      };
+    }
+  }
+
+  if (tentativeExigeConsommationFlash(tentative, String(tentative.attemptId))) {
+    const reservationSnap = await db
+      .collection('flash_sale_reservations')
+      .doc(String(tentative.attemptId))
+      .get();
+    const reservation = reservationSnap.exists ? reservationSnap.data() : null;
+    if (
+      reservation
+      && reservation.status === 'reserved'
+      && String(reservation.attemptId || tentative.attemptId) === String(tentative.attemptId)
+      && String(reservation.commandeId || commandeId) === commandeId
+      && String(reservation.uid || uid) === uid
+    ) {
+      return {
+        status: 409,
+        body: {
+          error: 'Une réservation de paiement est encore active. La suppression est bloquée.',
+          code: 'PAYMENT_RESERVATION_ACTIVE',
+        },
+      };
+    }
+  }
+
+  const synchronisation = await db.runTransaction(async (transaction) => {
+    const commandeRef = db.collection('commandes').doc(commandeId);
+    const snap = await transaction.get(commandeRef);
+    if (!snap.exists) return { ok: false };
+    const actuelle = snap.data();
+    const tentativeActuelle = actuelle.paymentCreationAttempt || {};
+    if (
+      String(actuelle.userId || '') !== uid
+      || String(actuelle.stripePaymentIntentId || '') !== paymentIntentId
+      || String(tentativeActuelle.attemptId || '') !== String(tentative.attemptId)
+      || String(tentativeActuelle.paymentIntentId || '') !== paymentIntentId
+    ) {
+      return { ok: false, remplacee: true };
+    }
+
+    const statutActuel = String(tentativeActuelle.status || '');
+    if (statutActuel === 'canceled') return { ok: true };
+    if (statutActuel !== 'created') return { ok: false, remplacee: true };
+
+    transaction.update(commandeRef, {
+      paymentCreationAttempt: {
+        ...tentativeActuelle,
+        status: 'canceled',
+        paymentIntentId,
+        canceledAt: new Date(),
+      },
+      paymentCreationLock: FieldValue.delete(),
+      updatedAt: new Date(),
+    });
+    return { ok: true };
+  });
+
+  if (!synchronisation?.ok) {
+    return refusPending;
+  }
+
+  return null;
+}
+
 app.post('/account/delete', requireUser, async (req, res) => {
   try {
     if (!db || !adminAuth) {
@@ -2564,12 +2887,20 @@ app.post('/account/delete', requireUser, async (req, res) => {
       const commande = orderDoc.data();
 
 	   const statutCommande = String(commande.statut || '').trim().toLowerCase();
+      const commandePayable = estStatutPayable(commande.statut)
+        || statutCommande === 'en attente de paiement';
 
-if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiement') {
-        return res.status(409).json({
-          error: 'Une commande est encore en attente. Veuillez la régler ou contacter MissOdora.',
-          code: 'ACCOUNT_HAS_PENDING_ORDERS'
+      if (commandePayable) {
+        const refusAnnulation = await verifierAnnulationConfirmeePourSuppression({
+          uid: req.uid,
+          commandeId: orderDoc.id,
+          commande,
+          scenario: stripeSimule ? scenarioStripe(req) : null,
         });
+        if (refusAnnulation) {
+          return res.status(refusAnnulation.status).json(refusAnnulation.body);
+        }
+        continue;
       }
 
       // Vérification directe auprès de Stripe des paiements incertains.
@@ -2584,8 +2915,9 @@ if (estStatutPayable(commande.statut) || statutCommande === 'en attente de paiem
         let paymentIntent;
 
         try {
-          paymentIntent = await stripe.paymentIntents.retrieve(
-            commande.stripePaymentIntentId
+          paymentIntent = await lirePaymentIntentStripe(
+            commande.stripePaymentIntentId,
+            stripeSimule ? scenarioStripe(req) : null
           );
         } catch (stripeError) {
           console.error(
@@ -5189,6 +5521,27 @@ const attemptId = crypto.randomUUID();
           };
         }
 
+        const remplacementApresAnnulation = (
+          annulationStripeConfirmee === true
+          && paymentIntentAnnuleId
+          && String(current.stripePaymentIntentId || '') === String(paymentIntentAnnuleId)
+          && String(previousAttempt.paymentIntentId || '') === String(paymentIntentAnnuleId)
+          && String(previousAttempt.attemptId || '')
+          && ['canceled', 'created'].includes(previousStatus)
+        ) ? {
+          ancienPaymentIntentId: String(paymentIntentAnnuleId),
+          ancienAttemptId: String(previousAttempt.attemptId),
+        } : null;
+
+        if (annulationStripeConfirmee === true && !remplacementApresAnnulation) {
+          return {
+            ok: false,
+            status: 409,
+            error: 'ANCIEN_PAIEMENT_A_VERIFIER',
+            message: 'Le paiement précédent doit être vérifié.'
+          };
+        }
+
 
         // Vérifier et réserver le code promo dans la même transaction
         // que la commande, afin d'empêcher toute utilisation concurrente.
@@ -5401,8 +5754,7 @@ const attemptId = crypto.randomUUID();
             ...planLecture.champsTentative,
         };
 
-        transaction.update(commandeRef, {
-
+        const miseAJourReservation = {
           paymentCreationAttempt: tentativeCreation,
           paymentCreationLock: {
             attemptId,
@@ -5414,9 +5766,18 @@ const attemptId = crypto.randomUUID();
           codePromo: codePromoNormalise || null,
           reductionAppliquee: reductionPromo,
           updatedAt: maintenant
-        });
+        };
 
-        return { ok: true };
+        if (remplacementApresAnnulation) {
+          miseAJourReservation.previousStripePaymentIntentId =
+            remplacementApresAnnulation.ancienPaymentIntentId;
+          miseAJourReservation.previousPaymentAttemptId =
+            remplacementApresAnnulation.ancienAttemptId;
+        }
+
+        transaction.update(commandeRef, miseAJourReservation);
+
+        return { ok: true, remplacementApresAnnulation };
       });
 
       if (!reservation.ok) {
@@ -5499,6 +5860,7 @@ const attemptId = crypto.randomUUID();
           montantCents: recalcul.montantCents,
           detailFacturation: recalcul.detail,
           reductionPromo,
+          remplacementApresAnnulation: reservation.remplacementApresAnnulation || null,
         })
         ));
 
