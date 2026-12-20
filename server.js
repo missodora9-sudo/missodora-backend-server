@@ -3516,6 +3516,15 @@ const {
 } = require('./flashCampaigns');
 const ALL_PRODUCTS = Object.values(produitsParMarque).flat();
 const PRODUCT_BY_ID = new Map(ALL_PRODUCTS.map((p) => [String(p.id), p]));
+const {
+  COLLECTION_DISPONIBILITE,
+  lireBooleenDisponible,
+  lireCarteDisponibilite,
+  disponibiliteProduit,
+  trouverProduitsIndisponibles,
+  trouverProduitsIndisponiblesTransaction,
+  reponseProduitIndisponible,
+} = require('./productAvailability');
 
 // Statuts autorisés pour le paiement
 const STATUTS_PAYABLES = [
@@ -5388,6 +5397,23 @@ console.log('Ancien PaymentIntent annulé et confirmé :', intentAnnule.id);
   }
 }
 
+try {
+  const indisponibles = await trouverProduitsIndisponibles(
+    db,
+    commande.articles,
+    PRODUCT_BY_ID,
+  );
+  if (indisponibles.length > 0) {
+    return res.status(409).json(reponseProduitIndisponible(indisponibles));
+  }
+} catch (error) {
+  console.error('[DISPONIBILITE] Vérification avant création impossible:', error);
+  return res.status(503).json({
+    error: 'DISPONIBILITE_INDISPONIBLE',
+    message: 'La disponibilité des produits n’a pas pu être vérifiée. Aucun paiement n’a été lancé.',
+  });
+}
+
 const attemptId = crypto.randomUUID();
       const idempotencyKey = `missodora-${attemptId}`;
 
@@ -5542,6 +5568,29 @@ const attemptId = crypto.randomUUID();
           };
         }
 
+        try {
+          const indisponiblesTransaction = await trouverProduitsIndisponiblesTransaction(
+            transaction,
+            db,
+            current.articles,
+            PRODUCT_BY_ID,
+          );
+          if (indisponiblesTransaction.length > 0) {
+            return {
+              ok: false,
+              status: 409,
+              ...reponseProduitIndisponible(indisponiblesTransaction),
+            };
+          }
+        } catch (error) {
+          console.error('[DISPONIBILITE] Lecture transaction impossible:', error);
+          return {
+            ok: false,
+            status: 503,
+            error: 'DISPONIBILITE_INDISPONIBLE',
+            message: 'La disponibilité des produits n’a pas pu être vérifiée. Aucun paiement n’a été lancé.',
+          };
+        }
 
         // Vérifier et réserver le code promo dans la même transaction
         // que la commande, afin d'empêcher toute utilisation concurrente.
@@ -7482,6 +7531,99 @@ app.get('/admin/stats', requireAdmin, async (req, res) => {
   } catch (error) {
     console.error('[ADMIN] Erreur stats:', error);
     return res.status(500).json({ error: 'Impossible de charger les statistiques' });
+  }
+});
+
+app.get('/admin/products', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const carte = await lireCarteDisponibilite(db);
+    const products = ALL_PRODUCTS.map((produit) => {
+      const productId = String(produit.id);
+      return {
+        productId,
+        nom: produit.nom || '',
+        collection: produit.collection || '',
+        disponible: disponibiliteProduit(carte, productId),
+      };
+    });
+
+    return res.json({ products });
+  } catch (error) {
+    console.error('[ADMIN] Lecture disponibilité produits impossible:', error);
+    return res.status(500).json({ error: 'Impossible de charger les produits' });
+  }
+});
+
+app.post('/admin/products/:productId/availability', requireAdmin, async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({ error: 'Firestore indisponible' });
+    }
+
+    const productId = String(req.params.productId || '').trim();
+    if (!productId || !PRODUCT_BY_ID.has(productId)) {
+      return res.status(404).json({ error: 'PRODUIT_INCONNU' });
+    }
+
+    const disponible = lireBooleenDisponible(req.body?.disponible);
+    if (disponible === null) {
+      return res.status(400).json({
+        error: 'DISPONIBILITE_INVALIDE',
+        message: 'Le champ disponible doit être true ou false.',
+      });
+    }
+
+    const produit = PRODUCT_BY_ID.get(productId);
+    await db.collection(COLLECTION_DISPONIBILITE).doc(productId).set({
+      productId,
+      disponible,
+      updatedAt: FieldValue.serverTimestamp(),
+      updatedBy: req.adminUid,
+    });
+
+    const enregistre = await db.collection(COLLECTION_DISPONIBILITE).doc(productId).get();
+    const data = enregistre.exists ? enregistre.data() || {} : {};
+
+    return res.json({
+      productId,
+      nom: produit.nom || '',
+      disponible: data.disponible === true,
+    });
+  } catch (error) {
+    console.error('[ADMIN] Écriture disponibilité impossible:', error);
+    return res.status(500).json({ error: 'Impossible de modifier la disponibilité' });
+  }
+});
+
+app.get('/products/availability', async (req, res) => {
+  try {
+    if (!db) {
+      return res.status(503).json({
+        error: 'DISPONIBILITE_INDISPONIBLE',
+        message: 'La disponibilité des produits est indisponible.',
+      });
+    }
+
+    const carte = await lireCarteDisponibilite(db);
+    const products = ALL_PRODUCTS.map((produit) => {
+      const productId = String(produit.id);
+      return {
+        productId,
+        disponible: disponibiliteProduit(carte, productId),
+      };
+    });
+
+    return res.json({ products });
+  } catch (error) {
+    console.error('[DISPONIBILITE] Lecture publique impossible:', error);
+    return res.status(503).json({
+      error: 'DISPONIBILITE_INDISPONIBLE',
+      message: 'La disponibilité des produits n’a pas pu être lue.',
+    });
   }
 });
 
