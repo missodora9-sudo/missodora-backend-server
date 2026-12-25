@@ -28,10 +28,10 @@ if (process.env.MISSODORA_ENV !== 'test') arret('MISSODORA_ENV doit valoir test.
 if (projets.length === 0 || projets.some((id) => id !== 'demo-no-project')) {
   arret('le projet doit etre demo-no-project.');
 }
-if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8080') {
+if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8180') {
   arret('Firestore Emulator inattendu.');
 }
-if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9099') {
+if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9199') {
   arret('Auth Emulator inattendu.');
 }
 if (process.env.GOOGLE_APPLICATION_CREDENTIALS) arret('GOOGLE_APPLICATION_CREDENTIALS est present.');
@@ -74,8 +74,8 @@ async function verifierEmulateurs() {
   let firestore;
   let auth;
   try {
-    firestore = await lireTexte('http://127.0.0.1:8080/');
-    auth = await lireTexte('http://127.0.0.1:9099/');
+    firestore = await lireTexte('http://127.0.0.1:8180/');
+    auth = await lireTexte('http://127.0.0.1:9199/');
   } catch (error) {
     arret(`emulateurs injoignables : ${error.message}`);
   }
@@ -186,10 +186,22 @@ async function ecrireCampagne(campaignId, lignes) {
 }
 
 async function ecrireCommande(uid, articles, suffixe = '') {
+  const generationSnap = await db.collection('generations_actives').doc(uid).get();
+  const generationActive = generationSnap.exists ? generationSnap.data() : null;
+  const generationCompte = String(generationActive?.generation || '');
+  if (
+    !generationActive
+    || generationActive.etat !== 'active'
+    || generationActive.claimEcrit !== true
+    || !/^[a-f0-9]{64}$/.test(generationCompte)
+  ) {
+    throw new Error('Generation active absente ou invalide pour la commande de test.');
+  }
   sequence += 1;
   const id = `cmd-flash-${sequence}${suffixe}`;
   await db.collection('commandes').doc(id).set({
     userId: uid,
+    generationCompte,
     statut: 'en_attente',
     articles,
     total: 1,
@@ -274,6 +286,8 @@ function intentDe(tentative, { recu, devise = 'eur', uid, commandeId, attemptId,
       uid,
       commandeId,
       attemptId: attemptId ?? tentative.attemptId,
+      generation: tentative.generation,
+      incarnation: tentative.incarnation,
     },
   };
 }
@@ -323,18 +337,36 @@ try {
       email: 'client-flash-reservations@test.local',
     });
   }
-  const jetonPersonnalise = await auth.createCustomToken(uid);
-  const echange = await fetch(
-    'http://127.0.0.1:9099/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: jetonPersonnalise, returnSecureToken: true }),
+  async function echangerJeton(uidCompte) {
+    const jetonPersonnalise = await auth.createCustomToken(uidCompte);
+    const echange = await fetch(
+      'http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: jetonPersonnalise, returnSecureToken: true }),
+      }
+    );
+    const corpsJeton = await echange.json();
+    if (!echange.ok || !corpsJeton.idToken) {
+      throw new Error('jeton Auth Emulator refuse.');
     }
-  );
-  const corpsJeton = await echange.json();
-  if (!echange.ok || !corpsJeton.idToken) arret('jeton Auth Emulator refuse.');
-  const token = corpsJeton.idToken;
+    return corpsJeton.idToken;
+  }
+
+  async function attendreCreationDistincte(uidCompte) {
+    const creationTime = (await auth.getUser(uidCompte)).metadata.creationTime;
+    const limite = Date.now() + 5000;
+    while (Date.now() < limite && new Date().toUTCString() === creationTime) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    if (new Date().toUTCString() === creationTime) {
+      arret('auth_time ne peut pas être distingué de creationTime.');
+    }
+  }
+
+  await attendreCreationDistincte(uid);
+  let token = await echangerJeton(uid);
 
   async function reservationsCommande(commandeId) {
     const snap = await db.collection('flash_sale_reservations')
@@ -351,8 +383,8 @@ try {
     GCLOUD_PROJECT: 'demo-no-project',
     GOOGLE_CLOUD_PROJECT: 'demo-no-project',
     FIREBASE_PROJECT_ID: 'demo-no-project',
-    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8080',
-    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9099',
+    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8180',
+    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9199',
     STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET: secretWebhook,
     PORT: port,
@@ -368,6 +400,29 @@ try {
   enfant.stderr.on('data', (morceau) => journal.push(String(morceau)));
   await attendreSante(enfant);
 
+  const initialisationGeneration = await fetch(`http://127.0.0.1:${port}/account/generation`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({}),
+  });
+  const texteInitialisation = await initialisationGeneration.text();
+  let corpsInitialisation;
+  try {
+    corpsInitialisation = JSON.parse(texteInitialisation);
+  } catch (_) {
+    corpsInitialisation = { brut: texteInitialisation };
+  }
+  if (
+    ![200, 201].includes(initialisationGeneration.status)
+    || corpsInitialisation.claimARenouveler !== true
+  ) {
+    throw new Error(`initialisation generation refusee : HTTP ${initialisationGeneration.status} ${JSON.stringify(corpsInitialisation)}`);
+  }
+  token = await echangerJeton(uid);
+
   await ecrireCampagne('campagne-simple', [{ ...ligneRoyale, quotaInitial: 5 }]);
   const commandeSimple = await ecrireCommande(uid, [
     articleFlash('campagne-simple', ligneRoyale, 1),
@@ -375,6 +430,9 @@ try {
   const paiementSimple = await payer(token, commandeSimple);
   const tentativeSimple = (await db.collection('commandes').doc(commandeSimple).get())
     .data().paymentCreationAttempt;
+  if (paiementSimple.status !== 200 || !tentativeSimple?.attemptId) {
+    throw new Error("Paiement simple refuse ou tentative absente : HTTP " + paiementSimple.status + " ; reponse " + JSON.stringify(paiementSimple.json) + " ; tentative " + JSON.stringify(tentativeSimple));
+  }
   const reservationSimple = await reservationDe(tentativeSimple.attemptId);
   const apresSimple = await campagneDe('campagne-simple');
   noter(

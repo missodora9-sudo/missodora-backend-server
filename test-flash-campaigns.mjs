@@ -2711,6 +2711,17 @@ test('une campagne absente, un groupe invalide ou un statut terminal refuse tout
   assert.equal(secondeConsommation.campagnes, undefined);
   assert.equal(ligneA.quantiteConsommee, 1);
 
+  const paiementDifferent = deciderConsommationFlash(decisionFlash(dejaConsommee, null, {
+    paymentIntentId: 'pi_different',
+    campagnesParId: {
+      'campagne-a': campagnePayable('campagne-a', ligneA),
+      'campagne-b': campagnePayable('campagne-b', ligneB),
+    },
+  }));
+  assert.equal(paiementDifferent.action, 'refuser');
+  assert.equal(paiementDifferent.campagnes, undefined);
+  assert.equal(ligneA.quantiteConsommee, 1);
+
   const dejaLiberee = reservationGroupes([
     { campaignId: 'campagne-a', lignes: [ligneGroupe('101', '50ml', 9900)] },
   ], 'released');
@@ -3532,7 +3543,20 @@ function verificationSucces(intent) {
 
 async function recevoirSucces(base, champs) {
   const attemptId = champs.attemptId || 'attempt-1';
-  const paymentIntent = champs.paymentIntent || intentSucces(attemptId, champs.montant);
+  let paymentIntent = champs.paymentIntent || intentSucces(attemptId, champs.montant);
+  if (!champs.paymentIntent) {
+    const tentative = base.lireChemin('commandes/cmd-1')?.paymentCreationAttempt;
+    if (tentative?.generation && tentative?.incarnation) {
+      paymentIntent = {
+        ...paymentIntent,
+        metadata: {
+          ...paymentIntent.metadata,
+          generation: tentative.generation,
+          incarnation: tentative.incarnation,
+        },
+      };
+    }
+  }
   return base.db.runTransaction((transaction) => traiterSuccesPaiement({
     transaction,
     db: base.db,
@@ -3851,7 +3875,20 @@ function verificationAnnulation(intent) {
 
 async function recevoirAnnulation(base, champs) {
   const attemptId = champs.attemptId || 'attempt-1';
-  const paymentIntent = champs.paymentIntent || intentAnnulation(attemptId, champs.montant);
+  let paymentIntent = champs.paymentIntent || intentAnnulation(attemptId, champs.montant);
+  if (!champs.paymentIntent) {
+    const tentative = base.lireChemin('commandes/cmd-1')?.paymentCreationAttempt;
+    if (tentative?.generation && tentative?.incarnation) {
+      paymentIntent = {
+        ...paymentIntent,
+        metadata: {
+          ...paymentIntent.metadata,
+          generation: tentative.generation,
+          incarnation: tentative.incarnation,
+        },
+      };
+    }
+  }
   return base.db.runTransaction((transaction) => traiterAnnulationPaiement({
     transaction,
     db: base.db,
@@ -4365,14 +4402,26 @@ const erreurStripeDefinitive = erreurCreationStripe(
   400
 );
 
+const GENERATION_TEST_PAIEMENT = 'a'.repeat(64);
+const INCARNATION_TEST_PAIEMENT = 'b'.repeat(64);
+
 function poserTentativeCreation(base, tentative) {
+  base.poser('generations_actives/client-1', {
+    etat: 'active',
+    claimEcrit: true,
+    generation: GENERATION_TEST_PAIEMENT,
+    incarnation: INCARNATION_TEST_PAIEMENT,
+  });
   base.poser('commandes/cmd-1', {
     userId: 'client-1',
+    generationCompte: GENERATION_TEST_PAIEMENT,
     statut: 'en_attente',
     paymentCreationAttempt: {
       attemptId: 'attempt-1',
       status: 'creating',
       amountCents: 17800,
+      generation: GENERATION_TEST_PAIEMENT,
+      incarnation: INCARNATION_TEST_PAIEMENT,
       ...tentative,
     },
   });
@@ -4843,6 +4892,8 @@ async function recevoirFinalisation(base) {
     attemptId: 'attempt-1',
     paymentIntent: { id: 'pi_1' },
     uid: 'client-1',
+    generation: GENERATION_TEST_PAIEMENT,
+    incarnation: INCARNATION_TEST_PAIEMENT,
     codePromoNormalise: '',
     montantCents: 17800,
     detailFacturation: [],
@@ -5145,6 +5196,8 @@ async function finaliserMontant(base, montantCents) {
     attemptId: 'attempt-1',
     paymentIntent: { id: 'pi_1' },
     uid: 'client-1',
+    generation: GENERATION_TEST_PAIEMENT,
+    incarnation: INCARNATION_TEST_PAIEMENT,
     codePromoNormalise: '',
     montantCents,
     detailFacturation: [],
