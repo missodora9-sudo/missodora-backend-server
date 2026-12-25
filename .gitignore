@@ -10,3 +10,12 @@ serviceAccount*.json
 
 # Dossier de tests locaux (à ne pas commiter)
 _tests-locaux/
+
+# Logs et backups de debug
+*.log
+*.bak
+*.bak-*
+*.backup-*
+*.backup-avant-*
+resultat-test-*.txt
+audit-dependencies-rules-tests.json
