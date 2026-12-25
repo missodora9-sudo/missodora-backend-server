@@ -4,27 +4,80 @@
 
 const path = require('path');
 const fs = require('fs');
+const {
+  estStaging,
+  validerScriptStaging,
+  verifierProjetAdminStaging,
+  PROJET_FIREBASE_PRODUCTION,
+} = require('../stagingGuards');
 
 // API modulaire (obligatoire avec firebase-admin v14)
-const { initializeApp, cert, getApps } = require('firebase-admin/app');
+const { initializeApp, cert, getApps, getApp } = require('firebase-admin/app');
 const { getFirestore } = require('firebase-admin/firestore');
 
 // Charger la clé de service (local ou Render)
 const localKey = path.resolve(__dirname, '../serviceAccountKey.json');
 const renderKey = '/etc/secrets/missodora-c1ced-firebase-adminsdk-fbsvc-6713db9fbe.json';
-const keyPath = process.env.GOOGLE_APPLICATION_CREDENTIALS
-  || (fs.existsSync(localKey) ? localKey : renderKey);
+const modeStaging = estStaging(process.env);
+let keyPath = null;
+let serviceAccount = null;
+let projetStagingDeclare = null;
 
-if (!fs.existsSync(keyPath)) {
-  console.error('❌ Fichier service account introuvable :', keyPath);
-  process.exit(1);
+if (modeStaging) {
+  const gardeStaging = validerScriptStaging(process.env);
+  if (!gardeStaging.ok) {
+    console.error('DEMARRAGE_REFUSE_STAGING :', gardeStaging.code);
+    process.exit(1);
+  }
+  keyPath = gardeStaging.cheminCertificat;
+  serviceAccount = gardeStaging.certificat;
+  projetStagingDeclare = gardeStaging.projet;
+  if (!keyPath || !serviceAccount || !projetStagingDeclare) {
+    console.error('DEMARRAGE_REFUSE_STAGING : FIREBASE_CERTIFICAT_INVALIDE');
+    process.exit(1);
+  }
+  if (String(serviceAccount.project_id || '') === PROJET_FIREBASE_PRODUCTION) {
+    console.error('DEMARRAGE_REFUSE_STAGING : FIREBASE_CERTIFICAT_PRODUCTION');
+    process.exit(1);
+  }
+} else {
+  keyPath = process.env.GOOGLE_APPLICATION_CREDENTIALS
+    || (fs.existsSync(localKey) ? localKey : renderKey);
+  if (!fs.existsSync(keyPath)) {
+    console.error('❌ Fichier service account introuvable :', keyPath);
+    process.exit(1);
+  }
+}
+
+function refuserSiProjetStagingIncorrect() {
+  if (!modeStaging) return;
+  const projetAdmin = String((getApp().options && getApp().options.projectId) || '');
+  const verifProjet = verifierProjetAdminStaging(projetStagingDeclare, projetAdmin);
+  if (!verifProjet.ok) {
+    console.error('DEMARRAGE_REFUSE_STAGING :', verifProjet.code);
+    process.exit(1);
+  }
 }
 
 // Initialisation unique avec l'API modulaire
 if (!getApps().length) {
-  const serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
-  initializeApp({ credential: cert(serviceAccount) });
+  if (!serviceAccount) {
+    serviceAccount = JSON.parse(fs.readFileSync(keyPath, 'utf8'));
+  }
+  if (
+    modeStaging &&
+    String(serviceAccount.project_id || '') === PROJET_FIREBASE_PRODUCTION
+  ) {
+    console.error('DEMARRAGE_REFUSE_STAGING : FIREBASE_CERTIFICAT_PRODUCTION');
+    process.exit(1);
+  }
+  initializeApp({
+    credential: cert(serviceAccount),
+    ...(modeStaging ? { projectId: projetStagingDeclare } : {})
+  });
 }
+
+refuserSiProjetStagingIncorrect();
 
 const db = getFirestore();
 
@@ -111,6 +164,8 @@ async function setProducts(args) {
     return;
   }
 
+  refuserSiProjetStagingIncorrect();
+
   const ref = db.collection('flash_sales').doc('active_sale');
   const update = {
     endTimestamp: Date.now() + hours * 3600 * 1000,
@@ -128,6 +183,7 @@ async function clear(args) {
     console.log('(dry-run — relance avec --apply)');
     return;
   }
+  refuserSiProjetStagingIncorrect();
   const ref = db.collection('flash_sales').doc('active_sale');
   await ref.set({ endTimestamp: Date.now() - 1, produitsDetail: [] }, { merge: true });
   console.log('✅ Vente flash terminée.');
