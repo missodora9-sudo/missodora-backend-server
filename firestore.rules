@@ -1,0 +1,282 @@
+
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // =====================================
+    // FONCTIONS DE SECURITE
+    // =====================================
+
+    function estConnecte() {
+      return request.auth != null;
+    }
+
+    function estAdmin() {
+      return estConnecte()
+        && request.auth.token.get('admin', false) == true;
+    }
+
+    function estProprietaire(uid) {
+      return estConnecte()
+        && request.auth.uid == uid;
+    }
+
+    function commandeEnAttente(data) {
+      return data.statut in [
+        'en_attente',
+        'pending',
+        'en attente',
+        'non payé'
+      ];
+    }
+
+    function commandeAvecVerrouPaiementActif(data) {
+      let lock = data.get('paymentCreationLock', null);
+      let attempt = data.get('paymentCreationAttempt', null);
+
+      let lockExpiresAt = lock is map
+        ? lock.get('expiresAt', null)
+        : null;
+
+      let attemptStatus = attempt is map
+        ? attempt.get('status', null)
+        : null;
+
+      return (
+        (
+          lockExpiresAt is timestamp
+          && lockExpiresAt > request.time
+        )
+        ||
+        attemptStatus in [
+          'creating',
+          'uncertain',
+          'created',
+          'succeeded'
+        ]
+      );
+    }
+    function commandeSansPaiementStripe(data) {
+      return data.get('stripePaymentIntentId', null) == null
+        && data.get('stripePaymentStatus', null) == null
+        && data.get('datePaiement', null) == null;
+    }
+
+    // =====================================
+    // PRODUITS
+    // =====================================
+
+    match /produits/{produitId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // =====================================
+    // VENTES FLASH
+    // =====================================
+
+    match /flash_sales/{document} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    // =====================================
+    // COMMANDES
+    // =====================================
+
+    match /commandes/{commandeId} {
+
+      // Lecture : propriétaire ou administrateur
+      allow read: if estAdmin()
+        || (
+          estConnecte()
+          && resource.data.userId == request.auth.uid
+        );
+
+      // Création d'une commande par son propriétaire
+      allow create: if estConnecte()
+        && request.resource.data.userId == request.auth.uid
+        && request.resource.data.id == commandeId
+        && request.resource.data.temp == false
+        && request.resource.data.statut in [
+          'en_attente',
+          'pending',
+          'en attente',
+          'non payé'
+        ]
+        && request.resource.data.articles is list
+        && request.resource.data.total is number
+        && request.resource.data.clientSnapshot is map
+        && request.resource.data.keys().hasOnly([
+          'id',
+          'userId',
+          'guestOrderId',
+          'temp',
+          'date',
+          'articles',
+          'total',
+          'statut',
+          'adresseLivraison',
+          'clientSnapshot',
+          'provenance',
+          'createdAt',
+          'updatedAt',
+          'reductionAppliquee',
+          'montantReduction',
+          'codePromo'
+        ]);
+
+      // Modification limitée des commandes en attente
+      allow update: if estConnecte()
+        && resource.data.userId == request.auth.uid
+        && commandeEnAttente(resource.data)
+        && !commandeAvecVerrouPaiementActif(resource.data)
+
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'articles',
+            'total',
+            'updatedAt',
+            'adresseLivraison',
+            'clientSnapshot',
+            'provenance'
+          ])
+
+        && request.resource.data.updatedAt == request.time
+        && request.resource.data.clientSnapshot is map
+
+        && (
+          // Avant la création du PaymentIntent :
+          // modification autorisée des données de commande.
+          commandeSansPaiementStripe(resource.data)
+
+          ||
+
+          // Après création du PaymentIntent :
+          // seule l'actualisation de updatedAt est autorisée.
+          (
+            resource.data.get('stripePaymentIntentId', null) != null
+            && resource.data.get('stripePaymentStatus', null) == null
+            && resource.data.get('datePaiement', null) == null
+            && request.resource.data.diff(resource.data)
+              .affectedKeys()
+              .hasOnly(['updatedAt'])
+          )
+        );
+
+      // Suppression : uniquement commande en attente
+      // et sans paiement Stripe associé
+      allow delete: if estConnecte()
+        && resource.data.userId == request.auth.uid
+        && commandeEnAttente(resource.data)
+        && !commandeAvecVerrouPaiementActif(resource.data)
+        && commandeSansPaiementStripe(resource.data);
+    }
+
+    // =====================================
+    // COMPTES UTILISATEURS
+    // =====================================
+
+    match /users/{userId} {
+
+      allow read: if estAdmin()
+        || estProprietaire(userId);
+
+      allow create: if estProprietaire(userId)
+        && request.resource.data.isGuest == false
+        && request.resource.data.emailContactVerified == false
+        && request.resource.data.verifiedContactEmail == null
+        && request.resource.data.emailContactVerifiedAt == null
+        && request.resource.data.keys().hasOnly([
+          'email',
+          'prenom',
+          'nom',
+          'telephone',
+          'adresse',
+          'avatar',
+          'createdAt',
+          'isGuest',
+          'emailContactVerified',
+          'verifiedContactEmail',
+          'emailContactVerifiedAt'
+        ]);
+
+      allow update: if estProprietaire(userId)
+        && request.resource.data.diff(resource.data)
+          .affectedKeys()
+          .hasOnly([
+            'email',
+            'prenom',
+            'nom',
+            'telephone',
+            'adresse',
+            'avatar',
+            'emailContactVerified',
+            'verifiedContactEmail',
+            'emailContactVerifiedAt'
+          ])
+        && (
+          // Modification normale du profil
+          !request.resource.data.diff(resource.data)
+            .affectedKeys()
+            .hasAny([
+              'emailContactVerified',
+              'verifiedContactEmail',
+              'emailContactVerifiedAt'
+            ])
+
+          ||
+
+          // Le client ne peut pas se déclarer vérifié.
+          (
+            request.resource.data.emailContactVerified == false
+            && request.resource.data.verifiedContactEmail == null
+            && request.resource.data.emailContactVerifiedAt == null
+          )
+        );
+
+      // La suppression du compte passe par le backend.
+      // Les commandes et factures doivent être conservées.
+      allow delete: if false;
+    }
+
+    // =====================================
+    // COLLECTIONS INTERNES
+    // =====================================
+
+    match /stripe_webhook_events/{document} {
+      allow read, write: if false;
+    }
+
+    match /emailContactVerifications/{document} {
+      allow read, write: if false;
+    }
+
+match /emailVerificationRateLimits/{document} {
+  allow read, write: if false;
+}
+
+    match /stocks/{document} {
+      allow read, write: if false;
+    }
+
+    match /stock_global/{document} {
+      allow read, write: if false;
+    }
+
+    match /commandes_invites/{document} {
+      allow read, write: if false;
+    }
+
+    // =====================================
+    // REFUS PAR DEFAUT
+    // =====================================
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
+
