@@ -15,6 +15,10 @@ const { getApps, getApp, initializeApp, cert } = require("firebase-admin/app");
 
 const { getAuth } = require("firebase-admin/auth");
 const { logAdminAction } = require("./adminAuditLog");
+const {
+  STATUTS_CHIFFRE_AFFAIRES,
+  chiffreAffairesDepuisCumulCentimes,
+} = require("./adminStats");
 
 const { creerServiceFactures } = require("./factures");
 const { creerStorageAdapterGCS } = require("./storageAdapterGCS");
@@ -10283,10 +10287,10 @@ app.post(
         targetId: null,
         before: null,
         after: {
-          examinees: resultat.examinees,
-          fermees: resultat.fermees,
-          erreurs: Array.isArray(resultat.erreurs) ? resultat.erreurs.length : 0,
-        },
+         examinees: resultat.examinees ?? 0,
+         fermees: resultat.fermees ?? 0,
+         erreurs: Array.isArray(resultat.erreurs) ? resultat.erreurs.length : 0,
+},
       });
 
       const reponse = reponseReconciliationExpiree(resultat);
@@ -10515,7 +10519,7 @@ app.get("/admin/stats", requireAdmin, async (req, res) => {
         .count()
         .get(),
       commandes
-        .where("statut", "in", ["payée", "expédiée", "livrée"])
+        .where("statut", "in", STATUTS_CHIFFRE_AFFAIRES)
         .aggregate({
           totalCA: require("firebase-admin/firestore").AggregateField.sum(
             "montantRecalcule",
@@ -10525,12 +10529,14 @@ app.get("/admin/stats", requireAdmin, async (req, res) => {
       db.collection("users").count().get(),
     ]);
 
-    const chiffreAffaires = Number(caAgg.data().totalCA || 0);
+    const chiffreAffaires = chiffreAffairesDepuisCumulCentimes(
+      caAgg.data().totalCA,
+    );
 
     return res.json({
       success: true,
       stats: {
-        chiffreAffaires: Math.round(chiffreAffaires * 100) / 100,
+        chiffreAffaires,
         commandesPayees: payeesAgg.data().count,
         commandesExpediees: expedieesAgg.data().count,
         commandesLivrees: livreesAgg.data().count,
