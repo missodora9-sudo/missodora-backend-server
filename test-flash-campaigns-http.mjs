@@ -1,6 +1,7 @@
 // Tests HTTP des routes admin de campagnes flash.
 // Emulateurs locaux demo-no-project uniquement.
 
+import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -90,8 +91,9 @@ async function verifierEmulateurs() {
   }
 }
 
-async function jetonPour(auth, uid, email, admin) {
+async function jetonPour(auth, uid, email, admin, utilisateursCrees) {
   await auth.createUser({ uid, email });
+  utilisateursCrees.push(uid);
   if (admin) {
     await auth.setCustomUserClaims(uid, { admin: true });
   }
@@ -202,7 +204,9 @@ const campagneValide = {
 
 let enfant = null;
 let db = null;
+let auth = null;
 let journal = [];
+const utilisateursCrees = [];
 
 try {
   await verifierEmulateurs();
@@ -213,7 +217,7 @@ try {
 
   initializeApp({ projectId: 'demo-no-project' });
   db = getFirestore();
-  const auth = getAuth();
+  auth = getAuth();
 
   await db.collection('flash_sales').doc('active_sale').set(leurreVente);
   await db.collection('produits').doc('101').set(leurreProduit);
@@ -243,17 +247,21 @@ try {
 
   await attendreSante(enfant);
 
+  const adminUid = `admin-flash-http-${randomUUID()}`;
+  const clientUid = `client-flash-http-${randomUUID()}`;
   const adminToken = await jetonPour(
     auth,
-    'admin-flash-http',
-    'admin-flash-http@test.local',
-    true
+    adminUid,
+    `${adminUid}@test.local`,
+    true,
+    utilisateursCrees
   );
   const clientToken = await jetonPour(
     auth,
-    'client-flash-http',
-    'client-flash-http@test.local',
-    false
+    clientUid,
+    `${clientUid}@test.local`,
+    false,
+    utilisateursCrees
   );
 
   const sansToken = [
@@ -461,7 +469,7 @@ try {
       && echecs[0].json?.error === 'COMBINAISON_DEJA_ACTIVE'
       && gagante?.status === 'active'
       && gagante?.published === true
-      && gagante?.publishedBy === 'admin-flash-http'
+      && gagante?.publishedBy === adminUid
       && Number.isFinite(gagante?.endTimestamp)
       && gagante.endTimestamp >= avantCourse + finAttendue - 5000
       && gagante.endTimestamp <= apresCourse + finAttendue + 5000
@@ -647,6 +655,20 @@ try {
   process.exitCode = 1;
 } finally {
   await arreterServeur(enfant);
+  if (auth) {
+    const erreursNettoyage = [];
+    for (const uid of utilisateursCrees) {
+      try {
+        await auth.deleteUser(uid);
+      } catch (error) {
+        erreursNettoyage.push(`${uid}: ${error.message}`);
+      }
+    }
+    if (erreursNettoyage.length > 0) {
+      console.error('FIN : nettoyage Auth incomplet.', erreursNettoyage.join(' ; '));
+      process.exitCode = 1;
+    }
+  }
   if (db) {
     try {
       const vente = await db.collection('flash_sales').doc('active_sale').get();

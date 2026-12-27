@@ -43,6 +43,7 @@ const {
 const { prixParContenance } = require('./data/prixParContenance.cjs');
 
 const dossier = path.dirname(fileURLToPath(import.meta.url));
+const cheminAdminFlash = path.join(dossier, 'routes', 'adminFlashCampaigns.js');
 const ADMIN = 'admin-test';
 const fieldValueTest = {
   delete() {
@@ -1837,25 +1838,34 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
   const fin = source.indexOf('// 📊 STATISTIQUES ADMIN');
   assert.ok(debut > 0 && fin > debut);
   const bloc = source.slice(debut, fin);
+  assert.equal(bloc.includes('creerRouteurAdminFlashCampaigns'), true);
+  assert.equal(bloc.includes('requireAdmin'), true);
+  assert.equal(bloc.includes('logAdminAction'), true);
+  assert.equal(bloc.includes("require(\"./flashCampaigns\")"), false);
+
+  const moduleAdmin = fs.readFileSync(cheminAdminFlash, 'utf8');
 
   const routesAdmin = [
-    "app.post('/admin/flash-sale', requireAdmin",
-    "app.post('/admin/flash-campaigns', requireAdmin",
-    "app.get('/admin/flash-campaigns', requireAdmin",
-    "app.post('/admin/flash-campaigns/reconcile-expired', requireAdmin",
-    "app.get('/admin/flash-campaigns/:campaignId', requireAdmin",
-    "app.post('/admin/flash-campaigns/:campaignId/publish', requireAdmin",
-    "app.post('/admin/flash-campaigns/:campaignId/close', requireAdmin",
-    "app.post('/admin/flash-campaigns/reconcile-projections', requireAdmin",
+    'router.get("/admin/flash-sale", requireAdmin',
+    'router.post("/admin/flash-sale", requireAdmin',
+    'router.post("/admin/flash-campaigns", requireAdmin',
+    'router.get("/admin/flash-campaigns", requireAdmin',
+    'router.post("/admin/flash-campaigns/reconcile-expired", requireAdmin',
+    'router.get("/admin/flash-campaigns/:campaignId", requireAdmin',
+    'router.post("/admin/flash-campaigns/:campaignId/publish", requireAdmin',
+    'router.post("/admin/flash-campaigns/:campaignId/archive-historique", requireAdmin',
+    'router.post("/admin/flash-campaigns/:campaignId/close", requireAdmin',
+    'router.post("/admin/flash-campaigns/reconcile-projections", requireAdmin',
+    'router.delete("/admin/flash-sale", requireAdmin',
   ];
 
   for (const route of routesAdmin) {
-    assert.equal(bloc.includes(route), true, route);
+    assert.equal(moduleAdmin.includes(route), true, route);
   }
 
-  const publication = bloc.slice(
-    bloc.indexOf("app.post('/admin/flash-sale'"),
-    bloc.indexOf("app.post('/admin/flash-campaigns'")
+  const publication = moduleAdmin.slice(
+    moduleAdmin.indexOf('router.post("/admin/flash-sale"'),
+    moduleAdmin.indexOf('router.post("/admin/flash-campaigns"')
   );
   assert.equal(publication.includes('reponsePublicationFlashDesactivee'), true);
   assert.equal(publication.includes('active_sale'), false);
@@ -1863,14 +1873,14 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
   assert.equal(publication.includes('runTransaction'), false);
   assert.equal(publication.includes('db'), false);
 
-  const nouvellesRoutes = bloc.slice(
-    bloc.indexOf("app.post('/admin/flash-campaigns'"),
-    bloc.indexOf("app.delete('/admin/flash-sale'")
+  const nouvellesRoutes = moduleAdmin.slice(
+    moduleAdmin.indexOf('router.post("/admin/flash-campaigns"'),
+    moduleAdmin.indexOf('router.delete("/admin/flash-sale"')
   );
   assert.equal(nouvellesRoutes.includes('active_sale'), false);
   assert.equal(nouvellesRoutes.includes('flash_sales'), false);
 
-  const suppression = bloc.slice(bloc.indexOf("app.delete('/admin/flash-sale'"));
+  const suppression = moduleAdmin.slice(moduleAdmin.indexOf('router.delete("/admin/flash-sale"'));
   assert.equal(suppression.includes('retirerProjectionFlash'), true);
   assert.equal(suppression.includes('active_sale'), false);
   assert.equal(suppression.includes('publierCampagneBrouillon'), false);
@@ -7284,10 +7294,10 @@ test('GET /admin/flash-campaigns reste sans écriture', async () => {
   assertAucuneEcriture(journal);
   assert.deepEqual(journal.flat().map((operation) => operation.type), ['query']);
 
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const source = fs.readFileSync(cheminAdminFlash, 'utf8');
   const lecture = source.slice(
-    source.indexOf("app.get('/admin/flash-campaigns'"),
-    source.indexOf("app.post('/admin/flash-campaigns/reconcile-expired'")
+    source.indexOf('router.get("/admin/flash-campaigns"'),
+    source.indexOf('router.post("/admin/flash-campaigns/reconcile-expired"')
   );
   assert.equal(lecture.includes('listerCampagnes'), true);
   assert.equal(lecture.includes('reconcilierCampagnesExpirees'), false);
@@ -7467,14 +7477,14 @@ function reponseHttp() {
 }
 
 function gestionnaireReconciliation(baseDb) {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
-  const debut = source.indexOf("app.post('/admin/flash-campaigns/reconcile-expired', requireAdmin, async (req, res) => {");
-  const fin = source.indexOf("app.get('/admin/flash-campaigns/:campaignId'");
+  const source = fs.readFileSync(cheminAdminFlash, 'utf8');
+  const debut = source.indexOf('router.post("/admin/flash-campaigns/reconcile-expired", requireAdmin, async (req, res) => {');
+  const fin = source.indexOf('router.post("/admin/flash-campaigns/reconcile-projections"');
   assert.ok(debut > 0 && fin > debut);
   const bloc = source.slice(debut, fin);
-  const finCorps = bloc.lastIndexOf('\n});');
+  const finCorps = bloc.lastIndexOf('});');
   assert.ok(finCorps > bloc.indexOf('async (req, res) =>'));
-  const corps = `${bloc.slice(bloc.indexOf('async (req, res) =>'), finCorps)}\n}`;
+  const corps = `${bloc.slice(bloc.indexOf('async (req, res) =>'), finCorps)} }`;
   const envoyerResultatCampagne = new Function(
     `${source.slice(
       source.indexOf('function envoyerResultatCampagne'),
@@ -7486,8 +7496,9 @@ function gestionnaireReconciliation(baseDb) {
     'reconcilierCampagnesExpirees',
     'reponseReconciliationExpiree',
     'envoyerResultatCampagne',
+    'logAdminAction',
     `return ${corps};`
-  )(baseDb, reconcilierCampagnesExpirees, reponseReconciliationExpiree, envoyerResultatCampagne);
+  )(baseDb, reconcilierCampagnesExpirees, reponseReconciliationExpiree, envoyerResultatCampagne, async () => {});
 }
 
 function provoquerTypeError(base, id) {
@@ -7675,11 +7686,11 @@ test('une erreur avant la boucle atteint le traitement de la route', async () =>
 });
 
 function gestionnaireLectureFlash(baseDb, signature, signatureSuivante) {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const source = fs.readFileSync(cheminAdminFlash, 'utf8');
   const debut = source.indexOf(signature);
   const finDemandee = source.indexOf(signatureSuivante);
   const relatifSuivant = debut >= 0
-    ? source.slice(debut + signature.length).search(/\napp\./)
+    ? source.slice(debut + signature.length).search(/\n\s*router\./)
     : -1;
   const finProchaineRoute = relatifSuivant >= 0
     ? debut + signature.length + relatifSuivant
@@ -7687,14 +7698,14 @@ function gestionnaireLectureFlash(baseDb, signature, signatureSuivante) {
   const fin = Math.min(finDemandee, finProchaineRoute);
   assert.ok(debut > 0 && fin > debut);
   const bloc = source.slice(debut, fin);
-  const finCorps = bloc.lastIndexOf('\n});');
+  const finCorps = bloc.lastIndexOf('});');
   assert.ok(finCorps > bloc.indexOf('async (req, res) =>'));
-  const corps = `${bloc.slice(bloc.indexOf('async (req, res) =>'), finCorps)}\n}`;
+  const corps = `${bloc.slice(bloc.indexOf('async (req, res) =>'), finCorps)} }`;
   const presenterCampagneFlash = new Function(
     'classerCampagne',
     `${source.slice(
       source.indexOf('function presenterCampagneFlash'),
-      source.indexOf("app.get('/admin/flash-campaigns'")
+      source.indexOf('router.get("/admin/flash-campaigns"')
     )}\nreturn presenterCampagneFlash;`
   )(classerCampagne);
   const envoyerResultatCampagne = new Function(
@@ -7775,8 +7786,8 @@ test('les lectures admin ajoutent presentation sans écrire', async () => {
   const http = reponseHttp();
   await gestionnaireLectureFlash(
     base.db,
-    "app.get('/admin/flash-campaigns', requireAdmin, async (req, res) => {",
-    "app.post('/admin/flash-campaigns/reconcile-expired'"
+    'router.get("/admin/flash-campaigns", requireAdmin, async (req, res) => {',
+    'router.post("/admin/flash-campaigns/reconcile-expired"'
   )({ adminUid: ADMIN }, http.res);
   const apres = Date.now();
   const journal = base.historique.slice(debut);
@@ -7824,8 +7835,8 @@ test('les lectures admin ajoutent presentation sans écrire', async () => {
   const detail = reponseHttp();
   await gestionnaireLectureFlash(
     base.db,
-    "app.get('/admin/flash-campaigns/:campaignId', requireAdmin, async (req, res) => {",
-    "app.post('/admin/flash-campaigns/:campaignId/publish'"
+    'router.get("/admin/flash-campaigns/:campaignId", requireAdmin, async (req, res) => {',
+    'router.post("/admin/flash-campaigns/:campaignId/publish"'
   )({ adminUid: ADMIN, params: { campaignId: 'expiree-reservee' } }, detail.res);
 
   assert.equal(detail.enregistrement.status, 200);
@@ -7845,8 +7856,8 @@ test('les lectures admin ajoutent presentation sans écrire', async () => {
   const absente = reponseHttp();
   await gestionnaireLectureFlash(
     base.db,
-    "app.get('/admin/flash-campaigns/:campaignId', requireAdmin, async (req, res) => {",
-    "app.post('/admin/flash-campaigns/:campaignId/publish'"
+    'router.get("/admin/flash-campaigns/:campaignId", requireAdmin, async (req, res) => {',
+    'router.post("/admin/flash-campaigns/:campaignId/publish"'
   )({ adminUid: ADMIN, params: { campaignId: 'inconnue' } }, absente.res);
   assert.equal(absente.enregistrement.status, 404);
   assert.equal(absente.enregistrement.body.error, 'CAMPAGNE_INTROUVABLE');
