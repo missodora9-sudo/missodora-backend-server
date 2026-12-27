@@ -11,14 +11,22 @@ const {
   STATUTS_CHIFFRE_AFFAIRES,
   chiffreAffairesDepuisCumulCentimes,
 } = require("./adminStats.js");
+const { creerRouteurAdminStats } = require("./routes/adminStats.js");
 
 function blocRouteAdminStats() {
-  const source = fs.readFileSync(path.join(dossier, "server.js"), "utf8");
-  const debut = source.indexOf('app.get("/admin/stats"');
-  const fin = source.indexOf('app.get("/admin/products"');
+  const source = fs.readFileSync(
+    path.join(dossier, "routes", "adminStats.js"),
+    "utf8",
+  );
+  const debut = source.indexOf('router.get("/admin/stats"');
+  const fin = source.indexOf("module.exports");
   assert.ok(debut >= 0, "route GET /admin/stats introuvable");
   assert.ok(fin > debut, "fin de la route GET /admin/stats introuvable");
   return source.slice(debut, fin);
+}
+
+function sourceServer() {
+  return fs.readFileSync(path.join(dossier, "server.js"), "utf8");
 }
 
 test("2100 centimes donnent 21,00 €", () => {
@@ -86,4 +94,58 @@ test("GET /admin/stats convertit le cumul et conserve les statuts CA", () => {
   assert.match(bloc, /where\("statut", "==", "expédiée"\)\.count\(\)/);
   assert.match(bloc, /where\("statut", "==", "livrée"\)\.count\(\)/);
   assert.match(bloc, /where\("statut", "==", "annulée"\)\.count\(\)/);
+});
+
+test("routes/adminStats.js importe le métier et protège la route", () => {
+  const source = fs.readFileSync(
+    path.join(dossier, "routes", "adminStats.js"),
+    "utf8",
+  );
+  assert.match(source, /function creerRouteurAdminStats\(\{\s*db,\s*requireAdmin\s*\}\)/);
+  assert.match(source, /require\("\.\.\/adminStats"\)/);
+  assert.match(source, /STATUTS_CHIFFRE_AFFAIRES/);
+  assert.match(source, /chiffreAffairesDepuisCumulCentimes/);
+  assert.match(
+    source,
+    /const \{ AggregateField \} = require\("firebase-admin\/firestore"\)/,
+  );
+  assert.equal(typeof creerRouteurAdminStats, "function");
+
+  const bloc = blocRouteAdminStats();
+  assert.match(bloc, /router\.get\("\/admin\/stats", requireAdmin,/);
+  assert.match(bloc, /AggregateField\.sum\(\s*"montantRecalcule"/);
+  assert.equal(bloc.includes('require("firebase-admin/firestore").AggregateField'), false);
+  assert.match(bloc, /status\(503\)\.json\(\{ error: "Firestore indisponible" \}\)/);
+  assert.match(
+    bloc,
+    /status\(\s*500\s*\)[\s\S]*json\(\{ error: "Impossible de charger les statistiques" \}\)/,
+  );
+  assert.match(
+    bloc,
+    /where\("statut", "not-in", \["payée", "expédiée", "livrée", "annulée"\]\)/,
+  );
+  assert.match(bloc, /chiffreAffaires,/);
+  assert.match(bloc, /commandesPayees:/);
+  assert.match(bloc, /commandesExpediees:/);
+  assert.match(bloc, /commandesLivrees:/);
+  assert.match(bloc, /commandesAnnulees:/);
+  assert.match(bloc, /commandesEnAttente:/);
+  assert.match(bloc, /totalCommandes:/);
+  assert.match(bloc, /totalUtilisateurs:/);
+  assert.match(bloc, /success: true/);
+});
+
+test("server.js monte le routeur admin stats et n'embarque plus la route", () => {
+  const source = sourceServer();
+  assert.match(
+    source,
+    /const \{ creerRouteurAdminStats \} = require\("\.\/routes\/adminStats"\)/,
+  );
+  assert.match(
+    source,
+    /app\.use\(\s*creerRouteurAdminStats\(\{\s*db,\s*requireAdmin,\s*\}\),\s*\)/,
+  );
+  assert.equal(source.includes('app.get("/admin/stats"'), false);
+  assert.equal(source.includes("STATUTS_CHIFFRE_AFFAIRES"), false);
+  assert.equal(source.includes("chiffreAffairesDepuisCumulCentimes"), false);
 });
