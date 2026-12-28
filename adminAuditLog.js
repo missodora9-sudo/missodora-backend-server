@@ -48,4 +48,23 @@ async function logAdminAction(db, { actorUid, action, targetId, before, after, m
   }
 }
 
-module.exports = { logAdminAction };
+async function logAdminActionStrict(db, { actorUid, action, targetId, before, after, meta }) {
+  if (!db) {
+    throw new Error("[AUDIT STRICT] db manquant, action refusée: " + action);
+  }
+  if (!actorUid || !action) {
+    throw new Error("[AUDIT STRICT] actorUid ou action manquant");
+  }
+
+  await db.collection(COLLECTION).add({
+    actorUid,
+    action,
+    targetId: targetId ?? null,
+    before: before ?? null,
+    after: after ?? null,
+    meta: meta ?? null,
+    timestamp: new Date(),
+  });
+}
+
+module.exports = { logAdminAction, logAdminActionStrict };

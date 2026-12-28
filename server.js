@@ -13,7 +13,7 @@ const {
 const { getApps, getApp, initializeApp, cert } = require("firebase-admin/app");
 
 const { getAuth } = require("firebase-admin/auth");
-const { logAdminAction } = require("./adminAuditLog");
+const { logAdminAction, logAdminActionStrict } = require("./adminAuditLog");
 const { creerRouteurAdminPromos } = require("./routes/adminPromos");
 const { creerRouteurAdminProducts } = require("./routes/adminProducts");
 const { creerRouteurAdminUsers } = require("./routes/adminUsers");
@@ -2639,6 +2639,17 @@ app.use(
     serviceFactures,
     requireUser,
     requireGenerationActive,
+  }),
+);
+
+const { creerRouteurAdminInvoiceDownload } = require("./routes/adminInvoiceDownload");
+
+app.use(
+  creerRouteurAdminInvoiceDownload({
+    db,
+    serviceFactures,
+    requireAdmin,
+    logAdminActionStrict,
   }),
 );
 async function verifierAnnulationConfirmeePourSuppression({
