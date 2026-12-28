@@ -302,6 +302,20 @@ try {
     ? disponibiliteInitiale.data?.disponible === true
     : true;
   const disponibleCible = !disponibleActuel;
+
+  const dispoPubliqueInitiale = await appel('GET', '/products/availability');
+  const produitsPublicsInitiaux = dispoPubliqueInitiale.json?.products;
+  const produitPublicInitial = Array.isArray(produitsPublicsInitiaux)
+    ? produitsPublicsInitiaux.find((item) => String(item?.productId) === produitCible)
+    : null;
+  noter(
+    'GET /products/availability sans token',
+    dispoPubliqueInitiale.status === 200
+      && Array.isArray(produitsPublicsInitiaux)
+      && produitPublicInitial?.disponible === disponibleActuel,
+    `HTTP ${dispoPubliqueInitiale.status}`
+  );
+
   const dispo = await appel('POST', `/admin/products/${produitCible}/availability`, {
     token: tokenAdmin,
     body: { disponible: disponibleCible },
@@ -318,6 +332,19 @@ try {
       && enregistre.data()?.productId === produitCible
       && enregistre.data()?.disponible === disponibleCible,
     `HTTP ${dispo.status}`
+  );
+
+  const dispoPubliqueMaj = await appel('GET', '/products/availability');
+  const produitsPublicsMaj = dispoPubliqueMaj.json?.products;
+  const produitPublicMaj = Array.isArray(produitsPublicsMaj)
+    ? produitsPublicsMaj.find((item) => String(item?.productId) === produitCible)
+    : null;
+  noter(
+    'GET /products/availability après mise à jour',
+    dispoPubliqueMaj.status === 200
+      && Array.isArray(produitsPublicsMaj)
+      && produitPublicMaj?.disponible === disponibleCible,
+    `HTTP ${dispoPubliqueMaj.status}`
   );
 
   const listePromos = await appel('GET', '/admin/promos', { token: tokenAdmin });

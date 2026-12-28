@@ -37,6 +37,7 @@ const {
 } = require("./services/adminClientOrdersUtils");
 const { creerRouteurAdminOrders } = require("./routes/adminOrders");
 const { creerRouteurVerifyPromo } = require("./routes/verifyPromo");
+const { creerRouteurProductAvailability } = require("./routes/productAvailability");
 const { creerServiceStripe } = require("./services/stripeService");
 
 const { creerServiceFactures } = require("./factures");
@@ -4999,8 +5000,6 @@ const PRODUCT_BY_ID = new Map(ALL_PRODUCTS.map((p) => [String(p.id), p]));
 const {
   COLLECTION_DISPONIBILITE,
   lireBooleenDisponible,
-  lireCarteDisponibilite,
-  disponibiliteProduit,
   trouverProduitsIndisponibles,
   trouverProduitsIndisponiblesTransaction,
   reponseProduitIndisponible,
@@ -8709,33 +8708,12 @@ app.use(
   }),
 );
 
-app.get("/products/availability", async (req, res) => {
-  try {
-    if (!db) {
-      return res.status(503).json({
-        error: "DISPONIBILITE_INDISPONIBLE",
-        message: "La disponibilité des produits est indisponible.",
-      });
-    }
-
-    const carte = await lireCarteDisponibilite(db);
-    const products = ALL_PRODUCTS.map((produit) => {
-      const productId = String(produit.id);
-      return {
-        productId,
-        disponible: disponibiliteProduit(carte, productId),
-      };
-    });
-
-    return res.json({ products });
-  } catch (error) {
-    console.error("[DISPONIBILITE] Lecture publique impossible:", error);
-    return res.status(503).json({
-      error: "DISPONIBILITE_INDISPONIBLE",
-      message: "La disponibilité des produits n’a pas pu être lue.",
-    });
-  }
-});
+app.use(
+  creerRouteurProductAvailability({
+    db,
+    allProducts: ALL_PRODUCTS,
+  }),
+);
 
 app.get("/health", (req, res) => {
   res.json({
