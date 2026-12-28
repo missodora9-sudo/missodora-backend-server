@@ -1907,11 +1907,15 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
   assert.equal(reservation.includes('active_sale'), false);
   assert.equal(reservation.includes('construireProjectionActiveSale'), false);
 
+  const sourceStripe = fs.readFileSync(path.join(dossier, 'services/stripeService.js'), 'utf8');
+  assert.equal(sourceStripe.includes('function creationStripeDefinitivementAbsente'), true);
+  assert.equal(sourceStripe.includes('publierCampagneBrouillon'), false);
+  assert.equal(sourceStripe.includes('retirerProjectionFlash'), false);
+
   const paiement = source.slice(
-    source.indexOf('function creationStripeDefinitivementAbsente'),
+    source.indexOf('function verifierObjetPaymentIntent'),
     source.indexOf('// ⚡ GESTION DES VENTES FLASH (ADMIN)')
   );
-  assert.equal(paiement.includes('function creationStripeDefinitivementAbsente'), true);
   assert.equal(paiement.includes('stripe_webhook_events'), true);
   assert.equal(paiement.includes('payment_intent.succeeded'), true);
   assert.equal(paiement.includes('payment_intent.canceled'), true);
@@ -4371,7 +4375,7 @@ test('un événement rejected est réévalué seulement si la tentative actuelle
 });
 
 function chargerAbsenceCreationStripe() {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const source = fs.readFileSync(path.join(dossier, 'services/stripeService.js'), 'utf8');
   const debut = source.indexOf('function creationStripeDefinitivementAbsente');
   const fin = source.indexOf('function scenarioStripe');
   assert.ok(debut > 0 && fin > debut);

@@ -470,11 +470,13 @@ noter('Stripe et webhook normalises a l usage', () => {
   assert.equal(resultat.stripeKey, 'sk_test_missodora_staging_fictive');
   assert.equal(resultat.webhook, webhookStaging);
   const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
-  assert.match(source, /stripe = Stripe\(stagingValidation\.stripeKey\)/);
-  assert.match(source, /stagingValidation\.webhook/);
+  const sourceStripe = fs.readFileSync(path.join(dossier, 'services/stripeService.js'), 'utf8');
+  assert.match(sourceStripe, /stripe = Stripe\(stagingValidation\.stripeKey\)/);
+  assert.match(sourceStripe, /stagingValidation\.webhook/);
   assert.match(source, /secretWebhookStripe/);
-  const blocStagingStripe = source.includes('if (isStaging) {\n  stripe = Stripe(process.env.STRIPE_SECRET_KEY);');
-  assert.equal(blocStagingStripe, false);
+  const initStagingParCleEnv = /if \(isStaging\) \{\s*stripe = Stripe\(process\.env\.STRIPE_SECRET_KEY\);/;
+  assert.equal(initStagingParCleEnv.test(source), false);
+  assert.equal(initStagingParCleEnv.test(sourceStripe), false);
 });
 
 noter('certificat staging lu une seule fois', () => {
