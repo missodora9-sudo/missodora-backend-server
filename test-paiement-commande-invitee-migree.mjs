@@ -451,7 +451,12 @@ try {
 
   const uidA = 'paiement-migre-a';
   const uidB = 'paiement-migre-b';
-  const tokenAInitial = await jetonPour(uidA, 'paiement-migre-a@test.local');
+  try {
+    await auth.getUser(uidA);
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
+    await auth.createUser({ uid: uidA, email: 'paiement-migre-a@test.local' });
+  }
 
   await db.collection('users').doc(uidA).set({
     email: 'paiement-migre-a@test.local',
@@ -471,17 +476,28 @@ try {
   });
   const tokenB = await jetonAvecGeneration(uidB, 'paiement-migre-b@test.local');
 
+  await attendreCreationDistincte(uidA);
+  const tokenAInitial = await jetonPour(uidA, 'paiement-migre-a@test.local');
   const initialisationGenerationA = await appel('POST', '/account/generation', {
     token: tokenAInitial,
     body: {},
   });
   const tokenA = await jetonPour(uidA, 'paiement-migre-a@test.local');
+  const chargeA = decoderChargeUtile(tokenA);
+  const generationASnap = await db.collection('generations_actives').doc(uidA).get();
+  const generationA = generationASnap.data() || {};
 
   noter(
-    'B generation A initialisee avec claims renouveles',
+    'A generation initialisee avec claims renouveles',
     (initialisationGenerationA.status === 200 || initialisationGenerationA.status === 201)
-      && Boolean(tokenA && tokenB),
-    'status=' + initialisationGenerationA.status,
+      && generationASnap.exists
+      && generationA.etat === 'active'
+      && generationA.claimEcrit === true
+      && Boolean(chargeA.missodoraGeneration)
+      && Boolean(chargeA.missodoraIncarnation)
+      && chargeA.missodoraGeneration === generationA.generation
+      && chargeA.missodoraIncarnation === generationA.incarnation,
+    `status=${initialisationGenerationA.status} code=${initialisationGenerationA.json?.code || initialisationGenerationA.json?.error || ''}`,
   );
   noter('B comptes A et B prepares avec profil de paiement', Boolean(tokenA && tokenB));
 

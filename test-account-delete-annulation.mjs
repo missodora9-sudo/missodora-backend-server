@@ -49,6 +49,34 @@ let db = null;
 let auth = null;
 let journal = [];
 let sequence = 0;
+const suffixeEvenement = `${Date.now().toString(36)}-${process.pid}`;
+
+function idEvenement(nom) {
+  return `${nom}-${suffixeEvenement}`;
+}
+
+function decrirePreuveGeneration(commande, intent) {
+  const tentative = (commande && commande.paymentCreationAttempt) || {};
+  const generationTentative = String(tentative.generation || '');
+  const incarnationTentative = String(tentative.incarnation || '');
+  const meta = (intent && intent.metadata) || {};
+  return {
+    generationCompte: commande && commande.generationCompte || null,
+    tentativeGeneration: tentative.generation || null,
+    tentativeIncarnation: tentative.incarnation || null,
+    metaGeneration: meta.generation || null,
+    metaIncarnation: meta.incarnation || null,
+    attemptIdCommande: tentative.attemptId || null,
+    attemptIdMeta: meta.attemptId || null,
+    paymentIntentIdCommande: tentative.paymentIntentId || null,
+    paymentIntentId: intent && intent.id || null,
+    formatGeneration: /^[a-f0-9]{64}$/.test(generationTentative),
+    formatIncarnation: /^[a-f0-9]{64}$/.test(incarnationTentative),
+    compteEqTentative: String(commande && commande.generationCompte || '') === generationTentative,
+    metaGenEqTentative: String(meta.generation || '') === generationTentative,
+    metaIncEqTentative: String(meta.incarnation || '') === incarnationTentative,
+  };
+}
 
 function noter(nom, ok, detail = '') {
   resultats.push({ nom, ok, detail });
@@ -105,18 +133,24 @@ function arreterServeur(processus) {
   });
 }
 
-async function creerSession(uid) {
-  await db.collection('users').doc(uid).set({
-    email: `${uid}@test.local`,
-    verifiedContactEmail: `${uid}@test.local`,
-    emailContactVerified: true,
-  });
-  try {
-    await auth.getUser(uid);
-  } catch (error) {
-    if (error.code !== 'auth/user-not-found') throw error;
-    await auth.createUser({ uid, email: `${uid}@test.local` });
+function decoderChargeUtile(jeton) {
+  const partie = String(jeton || '').split('.')[1] || '';
+  const normalise = partie.replace(/-/g, '+').replace(/_/g, '/');
+  return JSON.parse(Buffer.from(normalise, 'base64').toString('utf8'));
+}
+
+async function attendreCreationDistincte(uid) {
+  const creation = (await auth.getUser(uid)).metadata.creationTime;
+  const limite = Date.now() + 4000;
+  while (Date.now() < limite && new Date().toUTCString() === creation) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
   }
+  if (new Date().toUTCString() === creation) {
+    arret(`AUTH_DATE_AMBIGUE uid=${uid}`);
+  }
+}
+
+async function echangerJeton(uid) {
   const jetonPersonnalise = await auth.createCustomToken(uid);
   const echange = await fetch(
     'http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
@@ -131,6 +165,70 @@ async function creerSession(uid) {
   return corps.idToken;
 }
 
+async function verifierPaiementCree(paiement, commandeId) {
+  if (paiement.status !== 200) {
+    arret(`paiement refuse: HTTP ${paiement.status} ${JSON.stringify(paiement.json)}`);
+  }
+  if (!paiement.json) {
+    arret(`paiement refuse: HTTP ${paiement.status} ${JSON.stringify(paiement.json)}`);
+  }
+  const commande = (await db.collection('commandes').doc(commandeId).get()).data();
+  const tentative = commande && commande.paymentCreationAttempt;
+  const attemptId = String(tentative && tentative.attemptId || '');
+  const amountCents = Number(tentative && tentative.amountCents);
+  if (!tentative || !attemptId || !(Number.isSafeInteger(amountCents) && amountCents > 0)) {
+    arret(`paiement refuse: HTTP ${paiement.status} ${JSON.stringify(paiement.json)} attemptId=${attemptId} amountCents=${tentative && tentative.amountCents}`);
+  }
+}
+
+async function creerSession(uid) {
+  await db.collection('users').doc(uid).set({
+    email: `${uid}@test.local`,
+    verifiedContactEmail: `${uid}@test.local`,
+    emailContactVerified: true,
+  });
+  try {
+    await auth.getUser(uid);
+  } catch (error) {
+    if (error.code !== 'auth/user-not-found') throw error;
+    await auth.createUser({ uid, email: `${uid}@test.local` });
+  }
+  await attendreCreationDistincte(uid);
+  const tokenInitial = await echangerJeton(uid);
+  const initialisation = await fetch(`http://127.0.0.1:${port}/account/generation`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tokenInitial}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({}),
+  });
+  const texteInit = await initialisation.text();
+  let corpsInit = null;
+  try { corpsInit = JSON.parse(texteInit); } catch (_) { corpsInit = { brut: texteInit }; }
+  if (initialisation.status !== 200 && initialisation.status !== 201) {
+    arret(`initialisation de generation refusee pour ${uid}: HTTP ${initialisation.status} ${JSON.stringify(corpsInit)}`);
+  }
+  const generationSnap = await db.collection('generations_actives').doc(uid).get();
+  const generationActive = generationSnap.exists ? generationSnap.data() : null;
+  if (
+    !generationActive
+    || generationActive.etat !== 'active'
+    || generationActive.claimEcrit !== true
+  ) {
+    arret(`generation active invalide pour ${uid}`);
+  }
+  const tokenRenouvele = await echangerJeton(uid);
+  const charge = decoderChargeUtile(tokenRenouvele);
+  if (
+    charge.missodoraGeneration !== generationActive.generation
+    || charge.missodoraIncarnation !== generationActive.incarnation
+  ) {
+    arret(`claims de generation incoherents pour ${uid}`);
+  }
+  return { token: tokenRenouvele, generation: generationActive.generation };
+}
+
 async function compteAuthExiste(uid) {
   try {
     await auth.getUser(uid);
@@ -141,11 +239,14 @@ async function compteAuthExiste(uid) {
   }
 }
 
-async function ecrireCommande(uid) {
+async function ecrireCommande(uid, generation) {
+  const generationCompte = String(generation || '');
+  if (!generationCompte) arret(`generation absente pour la commande de ${uid}`);
   sequence += 1;
   const id = `cmd-annulation-${sequence}`;
   await db.collection('commandes').doc(id).set({
     userId: uid,
+    generationCompte,
     statut: 'en_attente',
     temp: false,
     articles: [{
@@ -190,6 +291,8 @@ function intentDe(tentative, { uid, commandeId, recu = 0 }) {
       uid,
       commandeId,
       attemptId: tentative.attemptId,
+      generation: tentative.generation,
+      incarnation: tentative.incarnation,
     },
   };
 }
@@ -283,25 +386,34 @@ try {
   await attendreSante(enfant);
 
   const uidAnnule = 'client-annulation-ok';
-  const tokenAnnule = await creerSession(uidAnnule);
-  const commandeAnnule = await ecrireCommande(uidAnnule);
+  const { token: tokenAnnule, generation: generationAnnule } = await creerSession(uidAnnule);
+  const commandeAnnule = await ecrireCommande(uidAnnule, generationAnnule);
   const paiementAnnule = await payer(tokenAnnule, commandeAnnule);
-  const tentativeAnnule = (await db.collection('commandes').doc(commandeAnnule).get())
-    .data().paymentCreationAttempt;
+  await verifierPaiementCree(paiementAnnule, commandeAnnule);
+  const commandeAnnuleDoc = (await db.collection('commandes').doc(commandeAnnule).get()).data();
+  const tentativeAnnule = commandeAnnuleDoc.paymentCreationAttempt;
+  const intentAnnule = intentDe(tentativeAnnule, { uid: uidAnnule, commandeId: commandeAnnule });
+  console.log('DIAG preuve annulation-ok', decrirePreuveGeneration(commandeAnnuleDoc, intentAnnule));
   const webhookAnnule = await envoyerWebhook(
     'payment_intent.canceled',
-    intentDe(tentativeAnnule, { uid: uidAnnule, commandeId: commandeAnnule }),
-    'evt_annulation_ok',
+    intentAnnule,
+    idEvenement('evt_annulation_ok'),
     'lecture-annulee'
   );
   const apresAnnulation = (await db.collection('commandes').doc(commandeAnnule).get()).data();
+  console.log('DIAG webhook annulation-ok', {
+    status: webhookAnnule.status,
+    texte: webhookAnnule.texte,
+    statutCommande: apresAnnulation.statut,
+    statutTentative: apresAnnulation.paymentCreationAttempt?.status,
+  });
   noter(
     'annulation confirmee laisse la commande payable',
     paiementAnnule.status === 200
       && webhookAnnule.status === 200
       && apresAnnulation.statut === 'en_attente'
       && apresAnnulation.paymentCreationAttempt.status === 'canceled',
-    `${webhookAnnule.status}/${apresAnnulation.statut}/${apresAnnulation.paymentCreationAttempt?.status}`
+    `${webhookAnnule.status}/${apresAnnulation.statut}/${apresAnnulation.paymentCreationAttempt?.status}/${webhookAnnule.texte}`
   );
 
   const reprise = await fetch(`http://127.0.0.1:${port}/create-payment-intent`, {
@@ -332,7 +444,7 @@ try {
   const ancienWebhook = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeAnnule, { uid: uidAnnule, commandeId: commandeAnnule }),
-    'evt_ancien_apres_reprise',
+    idEvenement('evt_ancien_apres_reprise'),
     'lecture-annulee'
   );
   const apresAncien = (await db.collection('commandes').doc(commandeAnnule).get()).data();
@@ -346,15 +458,21 @@ try {
   );
 
   const uidPaye = 'client-paye-conserve';
-  const tokenPaye = await creerSession(uidPaye);
-  const commandePaye = await ecrireCommande(uidPaye);
-  await payer(tokenPaye, commandePaye);
-  const tentativePaye = (await db.collection('commandes').doc(commandePaye).get())
-    .data().paymentCreationAttempt;
+  const { token: tokenPaye, generation: generationPaye } = await creerSession(uidPaye);
+  const commandePaye = await ecrireCommande(uidPaye, generationPaye);
+  await verifierPaiementCree(await payer(tokenPaye, commandePaye), commandePaye);
+  const commandePayeDoc = (await db.collection('commandes').doc(commandePaye).get()).data();
+  const tentativePaye = commandePayeDoc.paymentCreationAttempt;
+  const intentPayeSucces = intentDe(tentativePaye, {
+    uid: uidPaye,
+    commandeId: commandePaye,
+    recu: tentativePaye.amountCents,
+  });
+  console.log('DIAG preuve succes-conserve', decrirePreuveGeneration(commandePayeDoc, intentPayeSucces));
   const webhookPaye = await envoyerWebhook(
     'payment_intent.succeeded',
-    intentDe(tentativePaye, { uid: uidPaye, commandeId: commandePaye, recu: tentativePaye.amountCents }),
-    'evt_succes_conserve',
+    intentPayeSucces,
+    idEvenement('evt_succes_conserve'),
     'lecture-succeeded'
   );
   await db.collection('factures').doc('facture-conservee').set({
@@ -365,9 +483,33 @@ try {
   const annulationTardive = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativePaye, { uid: uidPaye, commandeId: commandePaye }),
-    'evt_annulation_tardive_payee',
+    idEvenement('evt_annulation_tardive_payee'),
     'lecture-annulee'
   );
+  const evtSuccesConserve = (await db.collection('stripe_webhook_events').doc(idEvenement('evt_succes_conserve')).get()).data();
+  const evtAnnulationTardive = (await db.collection('stripe_webhook_events').doc(idEvenement('evt_annulation_tardive_payee')).get()).data();
+  console.log('DIAG client-paye-conserve evt_succes_conserve', {
+    status: evtSuccesConserve?.status,
+    reason: evtSuccesConserve?.reason,
+    type: evtSuccesConserve?.type,
+    commandeId: evtSuccesConserve?.commandeId,
+    attemptId: evtSuccesConserve?.attemptId,
+    paymentIntentId: evtSuccesConserve?.paymentIntentId,
+  });
+  console.log('DIAG client-paye-conserve evt_annulation_tardive_payee', {
+    status: evtAnnulationTardive?.status,
+    reason: evtAnnulationTardive?.reason,
+    type: evtAnnulationTardive?.type,
+    commandeId: evtAnnulationTardive?.commandeId,
+    attemptId: evtAnnulationTardive?.attemptId,
+    paymentIntentId: evtAnnulationTardive?.paymentIntentId,
+  });
+  console.log('DIAG client-paye-conserve webhooks HTTP', {
+    webhookPayeStatus: webhookPaye.status,
+    webhookPayeTexte: webhookPaye.texte,
+    annulationTardiveStatus: annulationTardive.status,
+    annulationTardiveTexte: annulationTardive.texte,
+  });
   const apresTardive = (await db.collection('commandes').doc(commandePaye).get()).data();
   noter(
     'annulation tardive apres paiement succeeded',
@@ -381,7 +523,7 @@ try {
   const suppressionPaye = await supprimerCompte(tokenPaye, 'lecture-succeeded');
   const commandeConservee = await db.collection('commandes').doc(commandePaye).get();
   const factureConservee = await db.collection('factures').doc('facture-conservee').get();
-  const evenementConserve = await db.collection('stripe_webhook_events').doc('evt_succes_conserve').get();
+  const evenementConserve = await db.collection('stripe_webhook_events').doc(idEvenement('evt_succes_conserve')).get();
   noter(
     'commandes payees et factures conservees apres suppression',
     suppressionPaye.status === 200
@@ -393,15 +535,15 @@ try {
   );
 
   const uidSuccesPending = 'client-succes-pending';
-  const tokenSuccesPending = await creerSession(uidSuccesPending);
-  const commandeSuccesPending = await ecrireCommande(uidSuccesPending);
-  await payer(tokenSuccesPending, commandeSuccesPending);
+  const { token: tokenSuccesPending, generation: generationSuccesPending } = await creerSession(uidSuccesPending);
+  const commandeSuccesPending = await ecrireCommande(uidSuccesPending, generationSuccesPending);
+  await verifierPaiementCree(await payer(tokenSuccesPending, commandeSuccesPending), commandeSuccesPending);
   const tentativeSuccesPending = (await db.collection('commandes').doc(commandeSuccesPending).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeSuccesPending, { uid: uidSuccesPending, commandeId: commandeSuccesPending }),
-    'evt_succes_pending',
+    idEvenement('evt_succes_pending'),
     'lecture-annulee'
   );
   const refusSucces = await supprimerCompte(tokenSuccesPending, 'lecture-succeeded');
@@ -413,15 +555,15 @@ try {
   );
 
   const uidProcessing = 'client-processing';
-  const tokenProcessing = await creerSession(uidProcessing);
-  const commandeProcessing = await ecrireCommande(uidProcessing);
-  await payer(tokenProcessing, commandeProcessing);
+  const { token: tokenProcessing, generation: generationProcessing } = await creerSession(uidProcessing);
+  const commandeProcessing = await ecrireCommande(uidProcessing, generationProcessing);
+  await verifierPaiementCree(await payer(tokenProcessing, commandeProcessing), commandeProcessing);
   const tentativeProcessing = (await db.collection('commandes').doc(commandeProcessing).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeProcessing, { uid: uidProcessing, commandeId: commandeProcessing }),
-    'evt_processing',
+    idEvenement('evt_processing'),
     'lecture-annulee'
   );
   const refusProcessing = await supprimerCompte(tokenProcessing, 'lecture-processing');
@@ -433,15 +575,15 @@ try {
   );
 
   const uidIndispo = 'client-stripe-indispo';
-  const tokenIndispo = await creerSession(uidIndispo);
-  const commandeIndispo = await ecrireCommande(uidIndispo);
-  await payer(tokenIndispo, commandeIndispo);
+  const { token: tokenIndispo, generation: generationIndispo } = await creerSession(uidIndispo);
+  const commandeIndispo = await ecrireCommande(uidIndispo, generationIndispo);
+  await verifierPaiementCree(await payer(tokenIndispo, commandeIndispo), commandeIndispo);
   const tentativeIndispo = (await db.collection('commandes').doc(commandeIndispo).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeIndispo, { uid: uidIndispo, commandeId: commandeIndispo }),
-    'evt_annulation_indispo',
+    idEvenement('evt_annulation_indispo'),
     'lecture-annulee'
   );
   const refusIndispo = await supprimerCompte(tokenIndispo, 'lecture-indisponible');
@@ -452,15 +594,15 @@ try {
   );
 
   const uidMontant = 'client-montant-faux';
-  const tokenMontant = await creerSession(uidMontant);
-  const commandeMontant = await ecrireCommande(uidMontant);
-  await payer(tokenMontant, commandeMontant);
+  const { token: tokenMontant, generation: generationMontant } = await creerSession(uidMontant);
+  const commandeMontant = await ecrireCommande(uidMontant, generationMontant);
+  await verifierPaiementCree(await payer(tokenMontant, commandeMontant), commandeMontant);
   const tentativeMontant = (await db.collection('commandes').doc(commandeMontant).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeMontant, { uid: uidMontant, commandeId: commandeMontant }),
-    'evt_annulation_montant',
+    idEvenement('evt_annulation_montant'),
     'lecture-annulee'
   );
   await db.collection('commandes').doc(commandeMontant).update({
@@ -475,15 +617,15 @@ try {
   );
 
   const uidPromo = 'client-promo-active';
-  const tokenPromo = await creerSession(uidPromo);
-  const commandePromo = await ecrireCommande(uidPromo);
-  await payer(tokenPromo, commandePromo);
+  const { token: tokenPromo, generation: generationPromo } = await creerSession(uidPromo);
+  const commandePromo = await ecrireCommande(uidPromo, generationPromo);
+  await verifierPaiementCree(await payer(tokenPromo, commandePromo), commandePromo);
   const tentativePromo = (await db.collection('commandes').doc(commandePromo).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativePromo, { uid: uidPromo, commandeId: commandePromo }),
-    'evt_annulation_promo',
+    idEvenement('evt_annulation_promo'),
     'lecture-annulee'
   );
   await db.collection('commandes').doc(commandePromo).update({ codePromo: 'ACTIF10' });
@@ -503,15 +645,15 @@ try {
   );
 
   const uidSuppression = 'client-suppression-annulee';
-  const tokenSuppression = await creerSession(uidSuppression);
-  const commandeSuppression = await ecrireCommande(uidSuppression);
-  await payer(tokenSuppression, commandeSuppression);
+  const { token: tokenSuppression, generation: generationSuppression } = await creerSession(uidSuppression);
+  const commandeSuppression = await ecrireCommande(uidSuppression, generationSuppression);
+  await verifierPaiementCree(await payer(tokenSuppression, commandeSuppression), commandeSuppression);
   const tentativeSuppression = (await db.collection('commandes').doc(commandeSuppression).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeSuppression, { uid: uidSuppression, commandeId: commandeSuppression }),
-    'evt_annulation_suppression',
+    idEvenement('evt_annulation_suppression'),
     'lecture-annulee'
   );
   await db.collection('factures').doc('facture-suppression-annulee').set({
@@ -521,7 +663,7 @@ try {
   });
   const suppressionAnnule = await supprimerCompte(tokenSuppression, 'lecture-annulee');
   const commandeAnnuleConservee = await db.collection('commandes').doc(commandeSuppression).get();
-  const evenementAnnulation = await db.collection('stripe_webhook_events').doc('evt_annulation_suppression').get();
+  const evenementAnnulation = await db.collection('stripe_webhook_events').doc(idEvenement('evt_annulation_suppression')).get();
   const factureSuppression = await db.collection('factures').doc('facture-suppression-annulee').get();
   const profilSuppression = await db.collection('users').doc(uidSuppression).get();
   noter(
@@ -537,9 +679,9 @@ try {
   );
 
   const uidSucces = 'client-remplacement-succeeded';
-  const tokenSucces = await creerSession(uidSucces);
-  const commandeSucces = await ecrireCommande(uidSucces);
-  await payer(tokenSucces, commandeSucces);
+  const { token: tokenSucces, generation: generationSucces } = await creerSession(uidSucces);
+  const commandeSucces = await ecrireCommande(uidSucces, generationSucces);
+  await verifierPaiementCree(await payer(tokenSucces, commandeSucces), commandeSucces);
   const avantSucces = (await db.collection('commandes').doc(commandeSucces).get()).data();
   const refusSuccesPaiement = await payer(tokenSucces, commandeSucces, 'lecture-succeeded');
   const apresSucces = (await db.collection('commandes').doc(commandeSucces).get()).data();
@@ -553,9 +695,9 @@ try {
   );
 
   const uidProcessingRetry = 'client-remplacement-processing';
-  const tokenProcessingRetry = await creerSession(uidProcessingRetry);
-  const commandeProcessingRetry = await ecrireCommande(uidProcessingRetry);
-  await payer(tokenProcessingRetry, commandeProcessingRetry);
+  const { token: tokenProcessingRetry, generation: generationProcessingRetry } = await creerSession(uidProcessingRetry);
+  const commandeProcessingRetry = await ecrireCommande(uidProcessingRetry, generationProcessingRetry);
+  await verifierPaiementCree(await payer(tokenProcessingRetry, commandeProcessingRetry), commandeProcessingRetry);
   const avantProcessing = (await db.collection('commandes').doc(commandeProcessingRetry).get()).data();
   const refusProcessingRetry = await payer(tokenProcessingRetry, commandeProcessingRetry, 'lecture-processing');
   const apresProcessing = (await db.collection('commandes').doc(commandeProcessingRetry).get()).data();
@@ -569,9 +711,9 @@ try {
   );
 
   const uidIndispoRetry = 'client-annulation-indisponible';
-  const tokenIndispoRetry = await creerSession(uidIndispoRetry);
-  const commandeIndispoRetry = await ecrireCommande(uidIndispoRetry);
-  await payer(tokenIndispoRetry, commandeIndispoRetry);
+  const { token: tokenIndispoRetry, generation: generationIndispoRetry } = await creerSession(uidIndispoRetry);
+  const commandeIndispoRetry = await ecrireCommande(uidIndispoRetry, generationIndispoRetry);
+  await verifierPaiementCree(await payer(tokenIndispoRetry, commandeIndispoRetry), commandeIndispoRetry);
   const avantIndispo = (await db.collection('commandes').doc(commandeIndispoRetry).get()).data();
   const refusIndispoRetry = await payer(tokenIndispoRetry, commandeIndispoRetry, 'lecture-indisponible');
   const apresIndispo = (await db.collection('commandes').doc(commandeIndispoRetry).get()).data();
@@ -585,9 +727,9 @@ try {
   );
 
   const uidRecover = 'client-recuperation';
-  const tokenRecover = await creerSession(uidRecover);
-  const commandeRecover = await ecrireCommande(uidRecover);
-  await payer(tokenRecover, commandeRecover);
+  const { token: tokenRecover, generation: generationRecover } = await creerSession(uidRecover);
+  const commandeRecover = await ecrireCommande(uidRecover, generationRecover);
+  await verifierPaiementCree(await payer(tokenRecover, commandeRecover), commandeRecover);
   const tentativeRecover = (await db.collection('commandes').doc(commandeRecover).get())
     .data().paymentCreationAttempt;
   await db.collection('commandes').doc(commandeRecover).update({
@@ -605,15 +747,15 @@ try {
   );
 
   const uidRecoverAnnule = 'client-recuperation-annulee';
-  const tokenRecoverAnnule = await creerSession(uidRecoverAnnule);
-  const commandeRecoverAnnule = await ecrireCommande(uidRecoverAnnule);
-  await payer(tokenRecoverAnnule, commandeRecoverAnnule);
+  const { token: tokenRecoverAnnule, generation: generationRecoverAnnule } = await creerSession(uidRecoverAnnule);
+  const commandeRecoverAnnule = await ecrireCommande(uidRecoverAnnule, generationRecoverAnnule);
+  await verifierPaiementCree(await payer(tokenRecoverAnnule, commandeRecoverAnnule), commandeRecoverAnnule);
   const tentativeRecoverAnnule = (await db.collection('commandes').doc(commandeRecoverAnnule).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeRecoverAnnule, { uid: uidRecoverAnnule, commandeId: commandeRecoverAnnule }),
-    'evt_recover_annule',
+    idEvenement('evt_recover_annule'),
     'lecture-annulee'
   );
   const avantRecoverAnnule = (await db.collection('commandes').doc(commandeRecoverAnnule).get()).data();
@@ -637,9 +779,9 @@ try {
   ];
   for (const [nom, scenario] of casIncoherence) {
     const uidCas = `client-${scenario}`;
-    const tokenCas = await creerSession(uidCas);
-    const commandeCas = await ecrireCommande(uidCas);
-    await payer(tokenCas, commandeCas);
+    const { token: tokenCas, generation: generationCas } = await creerSession(uidCas);
+    const commandeCas = await ecrireCommande(uidCas, generationCas);
+    await verifierPaiementCree(await payer(tokenCas, commandeCas), commandeCas);
     const avantCas = (await db.collection('commandes').doc(commandeCas).get()).data();
     const refusCas = await payer(tokenCas, commandeCas, scenario);
     const apresCas = (await db.collection('commandes').doc(commandeCas).get()).data();
@@ -654,9 +796,9 @@ try {
   }
 
   const uidPiDifferent = 'client-pi-different';
-  const tokenPiDifferent = await creerSession(uidPiDifferent);
-  const commandePiDifferent = await ecrireCommande(uidPiDifferent);
-  await payer(tokenPiDifferent, commandePiDifferent);
+  const { token: tokenPiDifferent, generation: generationPiDifferent } = await creerSession(uidPiDifferent);
+  const commandePiDifferent = await ecrireCommande(uidPiDifferent, generationPiDifferent);
+  await verifierPaiementCree(await payer(tokenPiDifferent, commandePiDifferent), commandePiDifferent);
   await db.collection('commandes').doc(commandePiDifferent).update({
     'paymentCreationAttempt.paymentIntentId': 'pi_autre',
   });
@@ -702,11 +844,12 @@ try {
     closedBy: null,
   });
   const uidFlash = 'client-reprise-flash';
-  const tokenFlash = await creerSession(uidFlash);
+  const { token: tokenFlash, generation: generationFlash } = await creerSession(uidFlash);
   sequence += 1;
   const commandeFlash = `cmd-annulation-${sequence}`;
   await db.collection('commandes').doc(commandeFlash).set({
     userId: uidFlash,
+    generationCompte: generationFlash,
     statut: 'en_attente',
     temp: false,
     articles: [{
@@ -720,12 +863,13 @@ try {
     total: 49.99,
   });
   const paiementFlash = await payer(tokenFlash, commandeFlash, null, 'REPRISE10');
+  await verifierPaiementCree(paiementFlash, commandeFlash);
   const tentativeFlash = (await db.collection('commandes').doc(commandeFlash).get())
     .data().paymentCreationAttempt;
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeFlash, { uid: uidFlash, commandeId: commandeFlash }),
-    'evt_flash_annule',
+    idEvenement('evt_flash_annule'),
     'lecture-annulee'
   );
   const repriseFlash = await payer(tokenFlash, commandeFlash, 'lecture-annulee', 'REPRISE10');
@@ -736,7 +880,7 @@ try {
   const ancienWebhookFlash = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeFlash, { uid: uidFlash, commandeId: commandeFlash }),
-    'evt_flash_ancien',
+    idEvenement('evt_flash_ancien'),
     'lecture-annulee'
   );
   const reservationApresAncien = (await db.collection('flash_sale_reservations')
@@ -760,10 +904,10 @@ try {
   );
 
   const uidCreated = 'client-created-annule';
-  const tokenCreated = await creerSession(uidCreated);
+  const { token: tokenCreated, generation: generationCreated } = await creerSession(uidCreated);
   await db.collection('emailContactVerifications').doc(uidCreated).set({ code: '123456' });
-  const commandeCreated = await ecrireCommande(uidCreated);
-  await payer(tokenCreated, commandeCreated);
+  const commandeCreated = await ecrireCommande(uidCreated, generationCreated);
+  await verifierPaiementCree(await payer(tokenCreated, commandeCreated), commandeCreated);
   const avantCreated = (await db.collection('commandes').doc(commandeCreated).get()).data();
   await db.collection('factures').doc('facture-created-annule').set({
     commandeId: commandeCreated,
@@ -792,9 +936,9 @@ try {
   );
 
   const uidCreatedSucces = 'client-created-succeeded';
-  const tokenCreatedSucces = await creerSession(uidCreatedSucces);
-  const commandeCreatedSucces = await ecrireCommande(uidCreatedSucces);
-  await payer(tokenCreatedSucces, commandeCreatedSucces);
+  const { token: tokenCreatedSucces, generation: generationCreatedSucces } = await creerSession(uidCreatedSucces);
+  const commandeCreatedSucces = await ecrireCommande(uidCreatedSucces, generationCreatedSucces);
+  await verifierPaiementCree(await payer(tokenCreatedSucces, commandeCreatedSucces), commandeCreatedSucces);
   const avantCreatedSucces = (await db.collection('commandes').doc(commandeCreatedSucces).get()).data();
   const refusCreatedSucces = await supprimerCompte(tokenCreatedSucces, 'lecture-succeeded');
   const apresCreatedSucces = (await db.collection('commandes').doc(commandeCreatedSucces).get()).data();
@@ -810,9 +954,9 @@ try {
   );
 
   const uidCreatedProcessing = 'client-created-processing';
-  const tokenCreatedProcessing = await creerSession(uidCreatedProcessing);
-  const commandeCreatedProcessing = await ecrireCommande(uidCreatedProcessing);
-  await payer(tokenCreatedProcessing, commandeCreatedProcessing);
+  const { token: tokenCreatedProcessing, generation: generationCreatedProcessing } = await creerSession(uidCreatedProcessing);
+  const commandeCreatedProcessing = await ecrireCommande(uidCreatedProcessing, generationCreatedProcessing);
+  await verifierPaiementCree(await payer(tokenCreatedProcessing, commandeCreatedProcessing), commandeCreatedProcessing);
   const avantCreatedProcessing = (await db.collection('commandes').doc(commandeCreatedProcessing).get()).data();
   const refusCreatedProcessing = await supprimerCompte(tokenCreatedProcessing, 'lecture-processing');
   const apresCreatedProcessing = (await db.collection('commandes').doc(commandeCreatedProcessing).get()).data();
@@ -827,9 +971,9 @@ try {
   );
 
   const uidIndispoCreated = 'client-created-indispo';
-  const tokenIndispoCreated = await creerSession(uidIndispoCreated);
-  const commandeIndispoCreated = await ecrireCommande(uidIndispoCreated);
-  await payer(tokenIndispoCreated, commandeIndispoCreated);
+  const { token: tokenIndispoCreated, generation: generationIndispoCreated } = await creerSession(uidIndispoCreated);
+  const commandeIndispoCreated = await ecrireCommande(uidIndispoCreated, generationIndispoCreated);
+  await verifierPaiementCree(await payer(tokenIndispoCreated, commandeIndispoCreated), commandeIndispoCreated);
   await db.collection('factures').doc('facture-created-indispo').set({
     commandeId: commandeIndispoCreated,
     uid: uidIndispoCreated,
@@ -855,9 +999,9 @@ try {
     ['metadata attemptId', 'lecture-attempt-incorrect'],
   ]) {
     const uidMeta = `client-delete-${scenario}`;
-    const tokenMeta = await creerSession(uidMeta);
-    const commandeMeta = await ecrireCommande(uidMeta);
-    await payer(tokenMeta, commandeMeta);
+    const { token: tokenMeta, generation: generationMeta } = await creerSession(uidMeta);
+    const commandeMeta = await ecrireCommande(uidMeta, generationMeta);
+    await verifierPaiementCree(await payer(tokenMeta, commandeMeta), commandeMeta);
     const avantMeta = (await db.collection('commandes').doc(commandeMeta).get()).data();
     const refusMeta = await supprimerCompte(tokenMeta, scenario);
     const apresMeta = (await db.collection('commandes').doc(commandeMeta).get()).data();
@@ -878,9 +1022,9 @@ try {
     ['devise', 'lecture-devise-usd'],
   ]) {
     const uidMontantDelete = `client-delete-${scenario}`;
-    const tokenMontantDelete = await creerSession(uidMontantDelete);
-    const commandeMontantDelete = await ecrireCommande(uidMontantDelete);
-    await payer(tokenMontantDelete, commandeMontantDelete);
+    const { token: tokenMontantDelete, generation: generationMontantDelete } = await creerSession(uidMontantDelete);
+    const commandeMontantDelete = await ecrireCommande(uidMontantDelete, generationMontantDelete);
+    await verifierPaiementCree(await payer(tokenMontantDelete, commandeMontantDelete), commandeMontantDelete);
     const avantMontantDelete = (await db.collection('commandes').doc(commandeMontantDelete).get()).data();
     const refusMontantDelete = await supprimerCompte(tokenMontantDelete, scenario);
     const apresMontantDelete = (await db.collection('commandes').doc(commandeMontantDelete).get()).data();
@@ -895,9 +1039,9 @@ try {
   }
 
   const uidPromoCreated = 'client-promo-created';
-  const tokenPromoCreated = await creerSession(uidPromoCreated);
-  const commandePromoCreated = await ecrireCommande(uidPromoCreated);
-  await payer(tokenPromoCreated, commandePromoCreated);
+  const { token: tokenPromoCreated, generation: generationPromoCreated } = await creerSession(uidPromoCreated);
+  const commandePromoCreated = await ecrireCommande(uidPromoCreated, generationPromoCreated);
+  await verifierPaiementCree(await payer(tokenPromoCreated, commandePromoCreated), commandePromoCreated);
   const tentativePromoCreated = (await db.collection('commandes').doc(commandePromoCreated).get())
     .data().paymentCreationAttempt;
   await db.collection('commandes').doc(commandePromoCreated).update({ codePromo: 'BLOQUE10' });
@@ -922,11 +1066,12 @@ try {
   );
 
   const uidFlashCreated = 'client-flash-created';
-  const tokenFlashCreated = await creerSession(uidFlashCreated);
+  const { token: tokenFlashCreated, generation: generationFlashCreated } = await creerSession(uidFlashCreated);
   sequence += 1;
   const commandeFlashCreated = `cmd-annulation-${sequence}`;
   await db.collection('commandes').doc(commandeFlashCreated).set({
     userId: uidFlashCreated,
+    generationCompte: generationFlashCreated,
     statut: 'en_attente',
     temp: false,
     articles: [{
@@ -940,6 +1085,7 @@ try {
     total: 49.99,
   });
   const paiementFlashCreated = await payer(tokenFlashCreated, commandeFlashCreated);
+  await verifierPaiementCree(paiementFlashCreated, commandeFlashCreated);
   const tentativeFlashCreated = (await db.collection('commandes').doc(commandeFlashCreated).get())
     .data().paymentCreationAttempt;
   const reservationFlashCreated = await db.collection('flash_sale_reservations')
