@@ -72,6 +72,7 @@ const docsCommandesCrees = [];
 const docsFacturesCrees = [];
 const docsGenerationsCrees = [];
 const docsGenerationsHistoriqueCrees = [];
+const docsAuditCibles = [];
 
 function noter(nom, ok, detail = '') {
   resultats.push({ nom, ok, detail });
@@ -338,6 +339,33 @@ async function telechargerFacture(token, commandeId) {
   };
 }
 
+async function telechargerFactureAdmin(token, commandeId) {
+  const response = await fetch(
+    `${urlSuite}/admin/factures/${encodeURIComponent(commandeId)}/telecharger`,
+    {
+      method: 'GET',
+      headers: { Authorization: `Bearer ${token}` },
+    },
+  );
+  const buffer = Buffer.from(await response.arrayBuffer());
+  let json = null;
+  const contentType = String(response.headers.get('content-type') || '');
+  if (contentType.toLowerCase().includes('application/json')) {
+    try {
+      json = JSON.parse(buffer.toString('utf8'));
+    } catch {
+      json = null;
+    }
+  }
+  return {
+    status: response.status,
+    contentType,
+    contentDisposition: String(response.headers.get('content-disposition') || ''),
+    buffer,
+    json,
+  };
+}
+
 function serialiser(data) {
   return JSON.stringify(data, (_, valeur) => {
     if (valeur && typeof valeur.toDate === 'function') {
@@ -401,6 +429,12 @@ async function ecrireCommande(id, data) {
   await assurerDocumentsAbsents('commandes', [id]);
   await db.collection('commandes').doc(id).set(data);
   docsCommandesCrees.push(id);
+}
+
+async function ecrireFacture(id, data) {
+  await assurerDocumentsAbsents('factures', [id]);
+  await db.collection('factures').doc(id).set(data);
+  docsFacturesCrees.push(id);
 }
 
 async function etapeNettoyage(nom, action) {
@@ -491,9 +525,14 @@ try {
   const commandePayeeId = `tidl${suffixe}-payee`;
   const commandeImpayeeId = `tidl${suffixe}-impayee`;
   const commandeAbsenteId = `tidl${suffixe}-absente`;
+  const commandeFichierManquantId = `tidl${suffixe}-manquant`;
+  const uidAdmin = `tidladm${suffixe}`;
 
   const tokenA = await jetonAvecGeneration(uidA, emailA);
   const tokenB = await jetonAvecGeneration(uidB, emailB);
+  await creerCompte({ uid: uidAdmin, email: `${uidAdmin}@test.local` });
+  await auth.setCustomUserClaims(uidAdmin, { admin: true });
+  const tokenAdmin = await jetonPour(uidAdmin);
 
   await ecrireCommande(commandePayeeId, corpsCommandePayee({ uid: uidA, email: emailA }));
   await ecrireCommande(
@@ -514,7 +553,31 @@ try {
     commandePayeeId,
     commandeImpayeeId,
     commandeAbsenteId,
+    commandeFichierManquantId,
   ]);
+
+  await ecrireCommande(
+    commandeFichierManquantId,
+    corpsCommandePayee({ uid: uidA, email: emailA }),
+  );
+  const factureFichierManquant = {
+    orderId: commandeFichierManquantId,
+    uid: uidA,
+    invoiceNumber: 'FAC-2026-900001',
+    year: 2026,
+    status: 'ready',
+    storageProvider: 'gcs',
+    storageObjectName: `factures/2026/FAC-2026-900001_${commandeFichierManquantId}_absent.pdf`,
+    storageFileName: `FAC-2026-900001_${commandeFichierManquantId}_absent.pdf`,
+    amountCents: 14999,
+    reduction: 0,
+    issuedAt: new Date('2026-06-15T10:05:00.000Z'),
+    completedAt: new Date('2026-06-15T10:05:00.000Z'),
+    createdAt: new Date('2026-06-15T10:05:00.000Z'),
+    updatedAt: new Date('2026-06-15T10:05:00.000Z'),
+  };
+  await ecrireFacture(commandeFichierManquantId, factureFichierManquant);
+  docsAuditCibles.push(commandeFichierManquantId);
 
   await verifierAsync('commande inexistante : 404 sans facture', async () => {
     const avantCommande = await lireDocument('commandes', commandeAbsenteId);
@@ -541,6 +604,40 @@ try {
     assert.equal(apresCommande, avantCommande);
     assert.equal(avantFacture, null);
     assert.equal(apresFacture, null);
+  });
+
+  await verifierAsync('facture ready fichier absent : 409 client sans mutation', async () => {
+    const avantCommande = serialiser(await lireDocument('commandes', commandeFichierManquantId));
+    const avantFacture = serialiser(await lireDocument('factures', commandeFichierManquantId));
+    const reponse = await telechargerFacture(tokenA, commandeFichierManquantId);
+    const apresCommande = serialiser(await lireDocument('commandes', commandeFichierManquantId));
+    const apresFacture = serialiser(await lireDocument('factures', commandeFichierManquantId));
+    assert.equal(reponse.status, 409, `HTTP ${reponse.status}`);
+    assert.equal(reponse.json?.error, 'FACTURE_FICHIER_INTROUVABLE');
+    assert.equal(
+      String(reponse.contentType || '').toLowerCase().includes('application/pdf'),
+      false,
+      `contentType=${reponse.contentType}`,
+    );
+    assert.equal(apresCommande, avantCommande);
+    assert.equal(apresFacture, avantFacture);
+  });
+
+  await verifierAsync('facture ready fichier absent : 409 admin sans mutation', async () => {
+    const avantCommande = serialiser(await lireDocument('commandes', commandeFichierManquantId));
+    const avantFacture = serialiser(await lireDocument('factures', commandeFichierManquantId));
+    const reponse = await telechargerFactureAdmin(tokenAdmin, commandeFichierManquantId);
+    const apresCommande = serialiser(await lireDocument('commandes', commandeFichierManquantId));
+    const apresFacture = serialiser(await lireDocument('factures', commandeFichierManquantId));
+    assert.equal(reponse.status, 409, `HTTP ${reponse.status}`);
+    assert.equal(reponse.json?.error, 'FACTURE_FICHIER_INTROUVABLE');
+    assert.equal(
+      String(reponse.contentType || '').toLowerCase().includes('application/pdf'),
+      false,
+      `contentType=${reponse.contentType}`,
+    );
+    assert.equal(apresCommande, avantCommande);
+    assert.equal(apresFacture, avantFacture);
   });
 
   await verifierAsync('telechargement PDF par le proprietaire', async () => {
@@ -601,6 +698,18 @@ try {
   afficherJournauxServeur();
   process.exitCode = 1;
 } finally {
+  const okAudit = await etapeNettoyage('journaux audit temporaires', async () => {
+    if (!db) return;
+    const ids = [];
+    for (const cible of docsAuditCibles) {
+      const snaps = await db.collection('admin_audit_log')
+        .where('targetId', '==', cible)
+        .get();
+      ids.push(...snaps.docs.map((doc) => doc.id));
+    }
+    await supprimerParIds('admin_audit_log', ids);
+  });
+
   const okFactures = await etapeNettoyage('factures temporaires', async () => {
     if (!db) return;
     const ids = [...new Set([...docsFacturesCrees, ...docsCommandesCrees])];
@@ -644,7 +753,7 @@ try {
     await arreterServeur(enfant);
   });
 
-  nettoyageOk = okFactures && okCommandes && okGenerationsIdentites && okGenerations && okUtilisateurs && okServeur;
+  nettoyageOk = okAudit && okFactures && okCommandes && okGenerationsIdentites && okGenerations && okUtilisateurs && okServeur;
   const reussis = resultats.filter((item) => item.ok).length;
   const echecs = resultats.filter((item) => item.ok === false).length;
 

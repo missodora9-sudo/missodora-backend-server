@@ -778,24 +778,187 @@ fichierCreeParCetteTentative = fichier.id;
     return false;
   }
 
-  const flux = await storageAdapter.download(
-    facture.storageObjectName
-  );
+  function classerErreurLecture(erreur) {
+    const message = String((erreur && erreur.message) || erreur || '');
+    if (
+      message === 'STORAGE_OBJET_INTROUVABLE' ||
+      message === 'STOCKAGE_MEMOIRE_OBJET_INTROUVABLE'
+    ) {
+      const err = new Error('STORAGE_OBJET_INTROUVABLE');
+      err.code = 'STORAGE_OBJET_INTROUVABLE';
+      return err;
+    }
+    if (message === 'STORAGE_ACCES_REFUSE') {
+      const err = new Error('STORAGE_ACCES_REFUSE');
+      err.code = 'STORAGE_ACCES_REFUSE';
+      return err;
+    }
+    if (
+      message === 'STORAGE_INDISPONIBLE' ||
+      message === 'STOCKAGE_MEMOIRE_INDISPONIBLE'
+    ) {
+      const err = new Error('STORAGE_INDISPONIBLE');
+      err.code = 'STORAGE_INDISPONIBLE';
+      return err;
+    }
+
+    const codeHttp = Number(erreur && erreur.code);
+    if (codeHttp === 404) {
+      const err = new Error('STORAGE_OBJET_INTROUVABLE');
+      err.code = 'STORAGE_OBJET_INTROUVABLE';
+      return err;
+    }
+    if (codeHttp === 403) {
+      const err = new Error('STORAGE_ACCES_REFUSE');
+      err.code = 'STORAGE_ACCES_REFUSE';
+      return err;
+    }
+    if (codeHttp === 429 || (codeHttp >= 500 && codeHttp <= 599)) {
+      const err = new Error('STORAGE_INDISPONIBLE');
+      err.code = 'STORAGE_INDISPONIBLE';
+      return err;
+    }
+
+    if (!Number.isInteger(codeHttp) && /No such object/i.test(message)) {
+      const err = new Error('STORAGE_OBJET_INTROUVABLE');
+      err.code = 'STORAGE_OBJET_INTROUVABLE';
+      return err;
+    }
+
+    return erreur instanceof Error ? erreur : new Error(message);
+  }
+
+  function lireFluxComplet(flux) {
+    return new Promise((resolve, reject) => {
+      const morceaux = [];
+      let termine = false;
+
+      const retirer = () => {
+        flux.removeListener('error', echouer);
+        flux.removeListener('data', surDonnees);
+        flux.removeListener('end', reussir);
+        flux.removeListener('close', surFermeture);
+      };
+
+      const echouer = (erreur) => {
+        if (termine) return;
+        termine = true;
+        retirer();
+        reject(classerErreurLecture(erreur));
+      };
+
+      const reussir = () => {
+        if (termine) return;
+        termine = true;
+        retirer();
+        resolve(Buffer.concat(morceaux));
+      };
+
+      const surFermeture = () => {
+        if (termine) return;
+        const erreur = new Error('STORAGE_FLUX_INTERROMPU');
+        erreur.code = 'STORAGE_FLUX_INTERROMPU';
+        echouer(erreur);
+      };
+
+      const surDonnees = (morceau) => {
+        if (termine) return;
+        morceaux.push(Buffer.isBuffer(morceau) ? morceau : Buffer.from(morceau));
+      };
+
+      flux.once('error', echouer);
+      flux.on('data', surDonnees);
+      flux.once('end', reussir);
+      flux.once('close', surFermeture);
+    });
+  }
+
+  let flux;
+  try {
+    flux = await storageAdapter.download(
+      facture.storageObjectName
+    );
+  } catch (erreur) {
+    throw classerErreurLecture(erreur);
+  }
 
   if (!flux || typeof flux.pipe !== 'function') {
     throw new Error('STORAGE_FLUX_INVALIDE');
   }
 
-  res.setHeader('Content-Type', 'application/pdf');
-  res.setHeader(
-    'Content-Disposition',
-    `attachment; filename="${facture.invoiceNumber}.pdf"`
-  );
+  const pdf = await lireFluxComplet(flux);
 
-  flux.on('error', erreur => res.destroy(erreur));
-  flux.pipe(res);
+  if (!Buffer.isBuffer(pdf) || pdf.length === 0) {
+    throw new Error('STORAGE_FLUX_INVALIDE');
+  }
 
-  return true;
+  if (res.headersSent) {
+    throw new Error('STORAGE_EN_TETES_DEJA_ENVOYES');
+  }
+
+  return await new Promise((resolve, reject) => {
+    let termine = false;
+
+    const retirer = () => {
+      res.removeListener('error', surErreur);
+      res.removeListener('finish', surFinish);
+      res.removeListener('close', surClose);
+    };
+
+    const reponseEncoreOuverte = () =>
+      res.destroyed !== true
+      && res.closed !== true
+      && res.writableEnded !== true;
+
+    const detruireSiBesoin = (erreur) => {
+      if (
+        res.headersSent
+        && reponseEncoreOuverte()
+        && typeof res.destroy === 'function'
+      ) {
+        res.destroy(erreur);
+      }
+    };
+
+    const surFinish = () => {
+      if (termine) return;
+      termine = true;
+      retirer();
+      resolve(true);
+    };
+
+    const surErreur = (erreur) => {
+      if (termine) return;
+      termine = true;
+      retirer();
+      detruireSiBesoin(erreur);
+      reject(classerErreurLecture(erreur));
+    };
+
+    const surClose = () => {
+      if (termine) return;
+      termine = true;
+      retirer();
+      const erreur = new Error('STORAGE_REPONSE_INTERROMPUE');
+      erreur.code = 'STORAGE_REPONSE_INTERROMPUE';
+      reject(classerErreurLecture(erreur));
+    };
+
+    res.once('error', surErreur);
+    res.once('finish', surFinish);
+    res.once('close', surClose);
+
+    try {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${facture.invoiceNumber}.pdf"`
+      );
+      res.end(pdf);
+    } catch (erreur) {
+      surErreur(erreur);
+    }
+  });
 }
 
   return {

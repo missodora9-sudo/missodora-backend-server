@@ -1,5 +1,46 @@
 const express = require("express");
 
+function repondreErreurTelechargementFacture(res, error) {
+  if (res.headersSent) return true;
+
+  const message = String((error && error.message) || "");
+  const code = error && error.code;
+
+  if (
+    message === "STORAGE_OBJET_INTROUVABLE" ||
+    code === "STORAGE_OBJET_INTROUVABLE"
+  ) {
+    res.status(409).json({ error: "FACTURE_FICHIER_INTROUVABLE" });
+    return true;
+  }
+
+  if (
+    message === "STORAGE_ACCES_REFUSE" ||
+    code === "STORAGE_ACCES_REFUSE"
+  ) {
+    res.status(503).json({ error: "STOCKAGE_ACCES_REFUSE" });
+    return true;
+  }
+
+  if (
+    message === "STORAGE_INDISPONIBLE" ||
+    code === "STORAGE_INDISPONIBLE" ||
+    message === "STOCKAGE_MEMOIRE_INDISPONIBLE" ||
+    message === "STORAGE_FLUX_INTERROMPU" ||
+    code === "STORAGE_FLUX_INTERROMPU"
+  ) {
+    res.status(503).json({ error: "STOCKAGE_INDISPONIBLE" });
+    return true;
+  }
+
+  if (message.includes("FACTURE_EN_COURS")) {
+    res.status(409).json({ error: "FACTURE_EN_COURS" });
+    return true;
+  }
+
+  return false;
+}
+
 function creerRouteurInvoiceDownload({
   db,
   serviceFactures,
@@ -71,10 +112,10 @@ function creerRouteurInvoiceDownload({
         }
       } catch (error) {
         console.error("[FACTURE] Erreur téléchargement/régénération:", error);
+        if (repondreErreurTelechargementFacture(res, error)) {
+          return;
+        }
         if (!res.headersSent) {
-          if (String(error.message || "").includes("FACTURE_EN_COURS")) {
-            return res.status(409).json({ error: "FACTURE_EN_COURS" });
-          }
           return res
             .status(500)
             .json({ error: "Impossible de récupérer la facture" });

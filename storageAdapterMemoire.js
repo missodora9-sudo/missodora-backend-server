@@ -58,7 +58,7 @@ function creerStorageAdapterMemoire() {
       const objet = objetsStockes.get(objectName);
 
       if (!objet) {
-        throw new Error('STOCKAGE_MEMOIRE_OBJET_INTROUVABLE');
+        throw new Error('STORAGE_OBJET_INTROUVABLE');
       }
 
       return Readable.from([Buffer.from(objet.data)]);

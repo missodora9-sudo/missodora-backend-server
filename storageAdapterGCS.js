@@ -2,10 +2,64 @@
 const { Storage } = require('@google-cloud/storage');
 const { Readable } = require('stream');
 
+function extraireCodeHttp(erreur) {
+  if (!erreur || typeof erreur !== 'object') {
+    return null;
+  }
+
+  const candidats = [erreur.code, erreur.status, erreur.statusCode];
+  for (const candidat of candidats) {
+    const code = Number(candidat);
+    if (Number.isInteger(code) && code >= 100 && code <= 599) {
+      return code;
+    }
+  }
+
+  return null;
+}
+
+function erreurStockage(code) {
+  const erreur = new Error(code);
+  erreur.code = code;
+  return erreur;
+}
+
+function classerErreurLectureGcs(erreur) {
+  const codeHttp = extraireCodeHttp(erreur);
+  const message = String((erreur && erreur.message) || '');
+
+  if (codeHttp === 404) {
+    return erreurStockage('STORAGE_OBJET_INTROUVABLE');
+  }
+
+  if (codeHttp === 403) {
+    return erreurStockage('STORAGE_ACCES_REFUSE');
+  }
+
+  if (codeHttp === 429 || (codeHttp >= 500 && codeHttp <= 599)) {
+    return erreurStockage('STORAGE_INDISPONIBLE');
+  }
+
+  if (codeHttp == null && /No such object/i.test(message)) {
+    return erreurStockage('STORAGE_OBJET_INTROUVABLE');
+  }
+
+  if (
+    message === 'STORAGE_OBJET_INTROUVABLE' ||
+    message === 'STORAGE_ACCES_REFUSE' ||
+    message === 'STORAGE_INDISPONIBLE'
+  ) {
+    return erreurStockage(message);
+  }
+
+  return erreur instanceof Error ? erreur : new Error(String(erreur));
+}
+
 function creerStorageAdapterGCS({
   bucketName,
   keyFilename = null,
   isIsolatedTest = false,
+  bucket: bucketInjecte = null,
 }) {
   if (isIsolatedTest) {
     throw new Error('GCS_DESACTIVE_DANS_LES_TESTS');
@@ -15,11 +69,14 @@ function creerStorageAdapterGCS({
     throw new Error('GCS_BUCKET_NAME_MANQUANT');
   }
 
-  const storage = new Storage(
-    keyFilename ? { keyFilename } : {}
-  );
+  let bucket = bucketInjecte;
 
-  const bucket = storage.bucket(bucketName);
+  if (!bucket) {
+    const storage = new Storage(
+      keyFilename ? { keyFilename } : {}
+    );
+    bucket = storage.bucket(bucketName);
+  }
 
   function validerObjectName(objectName) {
     if (
@@ -107,7 +164,16 @@ function creerStorageAdapterGCS({
   async function download(objectName) {
     const nomValide = validerObjectName(objectName);
 
-    return bucket.file(nomValide).createReadStream();
+    try {
+      const [contenu] = await bucket.file(nomValide).download();
+      const buffer = Buffer.isBuffer(contenu)
+        ? contenu
+        : Buffer.from(contenu || []);
+
+      return Readable.from([buffer]);
+    } catch (error) {
+      throw classerErreurLectureGcs(error);
+    }
   }
 
   async function remove(objectName) {
@@ -127,4 +193,5 @@ function creerStorageAdapterGCS({
 
 module.exports = {
   creerStorageAdapterGCS,
+  classerErreurLectureGcs,
 };
