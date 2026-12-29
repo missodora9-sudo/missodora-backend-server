@@ -2,6 +2,7 @@
 // Emulateurs locaux demo-no-project et simulateur Stripe de test uniquement.
 
 import { spawn } from 'node:child_process';
+import crypto from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import Stripe from 'stripe';
@@ -58,6 +59,10 @@ let enfant = null;
 let db = null;
 let journal = [];
 let sequence = 0;
+const suffixeExecution = crypto.randomBytes(6).toString('hex');
+function evenement(nom) {
+  return `${nom}-${suffixeExecution}`;
+}
 
 function noter(nom, ok, detail = '') {
   resultats.push({ nom, ok, detail });
@@ -198,7 +203,7 @@ async function ecrireCommande(uid, articles, suffixe = '') {
     throw new Error('Generation active absente ou invalide pour la commande de test.');
   }
   sequence += 1;
-  const id = `cmd-flash-${sequence}${suffixe}`;
+  const id = `cmd-flash-${sequence}${suffixe}-${suffixeExecution}`;
   await db.collection('commandes').doc(id).set({
     userId: uid,
     generationCompte,
@@ -494,17 +499,17 @@ try {
   const premierSucces = await envoyerWebhook(
     'payment_intent.succeeded',
     intentSimple,
-    'evt_succes_simple'
+    evenement('evt_succes_simple')
   );
   const secondSucces = await envoyerWebhook(
     'payment_intent.succeeded',
     intentSimple,
-    'evt_succes_simple'
+    evenement('evt_succes_simple')
   );
   const troisiemeSucces = await envoyerWebhook(
     'payment_intent.succeeded',
     intentSimple,
-    'evt_succes_simple_autre'
+    evenement('evt_succes_simple_autre')
   );
   const campagneConsommee = await campagneDe('campagne-simple');
   const reservationConsommee = await reservationDe(tentativeSimple.attemptId);
@@ -532,9 +537,9 @@ try {
     commandeId: commandeAnnulation,
     recu: 0,
   });
-  await envoyerWebhook('payment_intent.canceled', intentAnnule, 'evt_annulation_1');
-  await envoyerWebhook('payment_intent.canceled', intentAnnule, 'evt_annulation_1');
-  await envoyerWebhook('payment_intent.canceled', intentAnnule, 'evt_annulation_2');
+  await envoyerWebhook('payment_intent.canceled', intentAnnule, evenement('evt_annulation_1'));
+  await envoyerWebhook('payment_intent.canceled', intentAnnule, evenement('evt_annulation_1'));
+  await envoyerWebhook('payment_intent.canceled', intentAnnule, evenement('evt_annulation_2'));
   const apresAnnulation = await campagneDe('campagne-annulation');
   const reservationAnnulee = await reservationDe(tentativeAnnulation.attemptId);
   noter(
@@ -555,7 +560,7 @@ try {
   const echecPaiement = await envoyerWebhook(
     'payment_intent.payment_failed',
     intentDe(tentativeEchec, { uid, commandeId: commandeEchec }),
-    'evt_payment_failed'
+    evenement('evt_payment_failed')
   );
   const reservationEchec = await reservationDe(tentativeEchec.attemptId);
   const apresEchec = await campagneDe('campagne-echec');
@@ -635,7 +640,7 @@ try {
   const webhookAvance = await envoyerWebhook(
     'payment_intent.succeeded',
     intentDe(etatAvant.tentative, { uid, commandeId: commandeAvance }),
-    'evt_avant_finalisation'
+    evenement('evt_avant_finalisation')
   );
   const reponseAvance = await promesseAvance;
   const reservationAvance = await reservationDe(etatAvant.tentative.attemptId);
@@ -751,7 +756,7 @@ try {
   const webhookOrdinaire = await envoyerWebhook(
     'payment_intent.succeeded',
     intentOrdinaire,
-    'evt_ordinaire'
+    evenement('evt_ordinaire')
   );
   const ordinairePayee = (await db.collection('commandes').doc(commandeOrdinaire).get()).data();
   noter(
@@ -779,8 +784,8 @@ try {
     recu: 0,
   });
   await Promise.all([
-    envoyerWebhook('payment_intent.succeeded', intentCourse, 'evt_course_succes'),
-    envoyerWebhook('payment_intent.canceled', intentCourseAnnule, 'evt_course_annulation'),
+    envoyerWebhook('payment_intent.succeeded', intentCourse, evenement('evt_course_succes')),
+    envoyerWebhook('payment_intent.canceled', intentCourseAnnule, evenement('evt_course_annulation')),
   ]);
   const reservationCourse = await reservationDe(tentativeCourse.attemptId);
   const compteurCourse = compteur(await campagneDe('campagne-course'), '101', '30ml');
@@ -813,9 +818,9 @@ try {
       commandeId: commandeMeta,
       attemptId: 'tentative-etrangere',
     }),
-    'evt_meta_incorrecte'
+    evenement('evt_meta_incorrecte')
   );
-  const evenementMeta = await db.collection('stripe_webhook_events').doc('evt_meta_incorrecte').get();
+  const evenementMeta = await db.collection('stripe_webhook_events').doc(evenement('evt_meta_incorrecte')).get();
   const reservationMeta = await reservationDe(tentativeMeta.attemptId);
   noter(
     'métadonnées incorrectes',
@@ -833,7 +838,7 @@ try {
       commandeId: commandeMeta,
       recu: 1,
     }),
-    'evt_montant_incorrect'
+    evenement('evt_montant_incorrect')
   );
   const mauvaiseDevise = await envoyerWebhook(
     'payment_intent.succeeded',
@@ -842,10 +847,10 @@ try {
       commandeId: commandeMeta,
       devise: 'usd',
     }),
-    'evt_devise_incorrecte'
+    evenement('evt_devise_incorrecte')
   );
-  const evenementMontant = await db.collection('stripe_webhook_events').doc('evt_montant_incorrect').get();
-  const evenementDevise = await db.collection('stripe_webhook_events').doc('evt_devise_incorrecte').get();
+  const evenementMontant = await db.collection('stripe_webhook_events').doc(evenement('evt_montant_incorrect')).get();
+  const evenementDevise = await db.collection('stripe_webhook_events').doc(evenement('evt_devise_incorrecte')).get();
   const reservationMontant = await reservationDe(tentativeMeta.attemptId);
   noter(
     'montant ou devise incorrects',
@@ -870,7 +875,7 @@ try {
     await envoyerWebhook(
       'payment_intent.canceled',
       intentDe(ancienne, { uid, commandeId, recu: 0 }),
-      'evt_reprise_meme'
+      evenement('evt_reprise_meme')
     );
     const reprise = await payer(token, commandeId, 'lecture-annulee');
     const apres = (await db.collection('commandes').doc(commandeId).get()).data();
@@ -912,7 +917,7 @@ try {
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeAutre, { uid, commandeId: commandeAutre, recu: 0 }),
-    'evt_reprise_autre'
+    evenement('evt_reprise_autre')
   );
   await db.collection('commandes').doc(commandeAutre).update({
     articles: [articleFlash('campagne-reprise-b', ligneRoyale, 1, 39.99)],
@@ -995,19 +1000,19 @@ try {
   const ancienWebhook = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(repriseMeme.ancienne, { uid, commandeId: repriseMeme.commandeId, recu: 0 }),
-    'evt_ancien_apres_reprise'
+    evenement('evt_ancien_apres_reprise')
   );
   const ancienSucces = await envoyerWebhook(
     'payment_intent.succeeded',
     intentDe(repriseMeme.ancienne, { uid, commandeId: repriseMeme.commandeId }),
-    'evt_ancien_succes_apres_reprise'
+    evenement('evt_ancien_succes_apres_reprise')
   );
   const replay = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(repriseMeme.ancienne, { uid, commandeId: repriseMeme.commandeId, recu: 0 }),
-    'evt_reprise_meme'
+    evenement('evt_reprise_meme')
   );
-  const evenementAncien = await db.collection('stripe_webhook_events').doc('evt_ancien_apres_reprise').get();
+  const evenementAncien = await db.collection('stripe_webhook_events').doc(evenement('evt_ancien_apres_reprise')).get();
   const reservationApresConflit = await reservationDe(repriseMeme.apres.attemptId);
   const tentativeApresConflit = (await db.collection('commandes').doc(repriseMeme.commandeId).get())
     .data().paymentCreationAttempt;
@@ -1079,7 +1084,7 @@ try {
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativePromoActif, { uid, commandeId: commandePromoActif, recu: 0 }),
-    'evt_promo_actif'
+    evenement('evt_promo_actif')
   );
   const promoApresWebhook = (await db.collection('promo_codes').doc('REPRISE11').get()).data();
   const reprisePromoActif = await payer(token, commandePromoActif, 'lecture-annulee', 'REPRISE11');
@@ -1108,7 +1113,7 @@ try {
   await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeOrdinaire, { uid, commandeId: commandeOrdinaireReprise, recu: 0 }),
-    'evt_ordinaire_annule'
+    evenement('evt_ordinaire_annule')
   );
   const repriseOrdinaire = await payer(token, commandeOrdinaireReprise, 'lecture-annulee');
   const reservationsOrdinaires = await reservationsCommande(commandeOrdinaireReprise);
@@ -1259,10 +1264,10 @@ try {
       commandeId: commandeRefusPromo,
       recu: 0,
     }),
-    'evt_ancien_refus_promo'
+    evenement('evt_ancien_refus_promo')
   );
   const evenementAncienPromo = await db.collection('stripe_webhook_events')
-    .doc('evt_ancien_refus_promo')
+    .doc(evenement('evt_ancien_refus_promo'))
     .get();
   const promoApresAncienWebhook = (await db.collection('promo_codes').doc('REFUS10').get()).data();
   const reservationApresAncienWebhook = await reservationDe(tentativeReprisePromo.attemptId);
@@ -1483,17 +1488,17 @@ try {
   const lectureIndisponible = await envoyerWebhook(
     'payment_intent.succeeded',
     intentRetrieve,
-    'evt_lecture_indisponible',
+    evenement('evt_lecture_indisponible'),
     'lecture-indisponible'
   );
   const lectureTimeout = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeRetrieve, { uid, commandeId: commandeRetrieve, recu: 0 }),
-    'evt_lecture_timeout',
+    evenement('evt_lecture_timeout'),
     'lecture-timeout'
   );
-  const evenementIndisponible = await db.collection('stripe_webhook_events').doc('evt_lecture_indisponible').get();
-  const evenementTimeout = await db.collection('stripe_webhook_events').doc('evt_lecture_timeout').get();
+  const evenementIndisponible = await db.collection('stripe_webhook_events').doc(evenement('evt_lecture_indisponible')).get();
+  const evenementTimeout = await db.collection('stripe_webhook_events').doc(evenement('evt_lecture_timeout')).get();
   const reservationApresLecture = await reservationDe(tentativeRetrieve.attemptId);
   const compteurApresLecture = compteur(await campagneDe('campagne-retrieve'), '101', '30ml');
   noter(
@@ -1515,10 +1520,10 @@ try {
   const lectureAbsente = await envoyerWebhook(
     'payment_intent.succeeded',
     intentAbsent,
-    'evt_lecture_absente',
+    evenement('evt_lecture_absente'),
     'lecture-succeeded'
   );
-  const evenementAbsent = await db.collection('stripe_webhook_events').doc('evt_lecture_absente').get();
+  const evenementAbsent = await db.collection('stripe_webhook_events').doc(evenement('evt_lecture_absente')).get();
   const reservationApresAbsent = await reservationDe(tentativeRetrieve.attemptId);
   const tentativeApresAbsent = (await db.collection('commandes').doc(commandeRetrieve).get())
     .data().paymentCreationAttempt;
@@ -1539,10 +1544,10 @@ try {
   const lectureIncompatible = await envoyerWebhook(
     'payment_intent.succeeded',
     intentRetrieve,
-    'evt_statut_incompatible',
+    evenement('evt_statut_incompatible'),
     'lecture-processing'
   );
-  const evenementIncompatible = await db.collection('stripe_webhook_events').doc('evt_statut_incompatible').get();
+  const evenementIncompatible = await db.collection('stripe_webhook_events').doc(evenement('evt_statut_incompatible')).get();
   const reservationIncompatible = await reservationDe(tentativeRetrieve.attemptId);
   const tentativeIncompatible = (await db.collection('commandes').doc(commandeRetrieve).get())
     .data().paymentCreationAttempt;
@@ -1562,7 +1567,7 @@ try {
   const lectureCoherente = await envoyerWebhook(
     'payment_intent.succeeded',
     intentRetrieve,
-    'evt_retrieve_coherent'
+    evenement('evt_retrieve_coherent')
   );
   const reservationCoherente = await reservationDe(tentativeRetrieve.attemptId);
   const tentativeCoherente = (await db.collection('commandes').doc(commandeRetrieve).get())
@@ -1591,12 +1596,12 @@ try {
     envoyerWebhook(
       'payment_intent.succeeded',
       intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
-      'evt_course_webhook'
+      evenement('evt_course_webhook')
     ),
     envoyerWebhook(
       'payment_intent.succeeded',
       intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
-      'evt_course_webhook'
+      evenement('evt_course_webhook')
     ),
   ]);
   const compteurCourseWebhook = compteur(await campagneDe('campagne-course-webhook'), '101', '30ml');
@@ -1612,20 +1617,20 @@ try {
   const conflitPresent = await envoyerWebhook(
     'payment_intent.succeeded',
     intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
-    'evt_course_webhook',
+    evenement('evt_course_webhook'),
     'conflit-already-exists'
   );
   const conflitAbsent = await envoyerWebhook(
     'payment_intent.succeeded',
     intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook }),
-    'evt_conflit_absent',
+    evenement('evt_conflit_absent'),
     'conflit-already-exists'
   );
-  const evenementConflitAbsent = await db.collection('stripe_webhook_events').doc('evt_conflit_absent').get();
+  const evenementConflitAbsent = await db.collection('stripe_webhook_events').doc(evenement('evt_conflit_absent')).get();
   const precondition = await envoyerWebhook(
     'payment_intent.canceled',
     intentDe(tentativeCourseWebhook, { uid, commandeId: commandeCourseWebhook, recu: 0 }),
-    'evt_precondition_absente',
+    evenement('evt_precondition_absente'),
     'conflit-precondition'
   );
   const compteurConflit = compteur(await campagneDe('campagne-course-webhook'), '101', '30ml');
@@ -1653,9 +1658,9 @@ try {
   const campagneDiscordante = await envoyerWebhook(
     'payment_intent.succeeded',
     intentDe(tentativeCampagne, { uid, commandeId: commandeCampagne }),
-    'evt_campagne_discordante'
+    evenement('evt_campagne_discordante')
   );
-  const evenementCampagne = await db.collection('stripe_webhook_events').doc('evt_campagne_discordante').get();
+  const evenementCampagne = await db.collection('stripe_webhook_events').doc(evenement('evt_campagne_discordante')).get();
   const compteurCampagne = compteur(await campagneDe('campagne-campagne-fausse'), '101', '30ml');
   noter(
     'identifiants de campagne incohérents',

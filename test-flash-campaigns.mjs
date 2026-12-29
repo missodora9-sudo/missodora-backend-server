@@ -40,6 +40,7 @@ const {
   verifierCampagnePayable,
   trouverLigneCampagne,
 } = require('./flashCampaigns.js');
+const { creerServiceTransactionsPaiement } = require('./services/stripePaymentTransactions.js');
 const { prixParContenance } = require('./data/prixParContenance.cjs');
 
 const dossier = path.dirname(fileURLToPath(import.meta.url));
@@ -1912,15 +1913,28 @@ test('les routes admin et la publication sont bien branchées dans server.js', (
   assert.equal(sourceStripe.includes('publierCampagneBrouillon'), false);
   assert.equal(sourceStripe.includes('retirerProjectionFlash'), false);
 
-  const paiement = source.slice(
-    source.indexOf('function verifierObjetPaymentIntent'),
+  const sourceTransactions = fs.readFileSync(path.join(dossier, 'services/stripePaymentTransactions.js'), 'utf8');
+  const paiementModule = sourceTransactions.slice(
+    sourceTransactions.indexOf('function verifierObjetPaymentIntent'),
+    sourceTransactions.indexOf('module.exports')
+  );
+  const paiementServeur = source.slice(
+    source.indexOf('/webhook/stripe'),
     source.indexOf('// ⚡ GESTION DES VENTES FLASH (ADMIN)')
   );
+  const paiement = paiementModule + paiementServeur;
   assert.equal(paiement.includes('stripe_webhook_events'), true);
   assert.equal(paiement.includes('payment_intent.succeeded'), true);
   assert.equal(paiement.includes('payment_intent.canceled'), true);
   assert.equal(paiement.includes('publierCampagneBrouillon'), false);
   assert.equal(paiement.includes('retirerProjectionFlash'), false);
+  assert.equal(source.includes('function verifierObjetPaymentIntent'), false);
+  assert.equal(source.includes('creerServiceTransactionsPaiement'), true);
+  assert.equal(source.includes('const transactionsPaiement = creerServiceTransactionsPaiement'), true);
+  assert.equal(source.includes('transactionsPaiement.forcerConflitTransaction(scenarioLecture)'), true);
+  assert.equal(source.includes('transactionsPaiement.verifierPaymentIntentEvenement'), true);
+  assert.equal(source.includes('transactionsPaiement.transactionPaymentIntentSucceeded'), true);
+  assert.equal(source.includes('transactionsPaiement.transactionPaymentIntentCanceled'), true);
 });
 
 function ligneReservation(productId, contenance, quantite, prixFlashCents) {
@@ -2821,7 +2835,7 @@ test('plusieurs lignes d’une même campagne produisent une seule entrée', () 
 });
 
 function chargerRevaliderFlashTransaction() {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
+  const source = fs.readFileSync(path.join(dossier, 'services/stripePaymentTransactions.js'), 'utf8');
   const debut = source.indexOf('function verifierObjetPaymentIntent');
   const fin = source.indexOf('function codeTransactionFirestore');
   assert.ok(debut > 0 && fin > debut);
@@ -3486,55 +3500,45 @@ test('une commande sans flash libère une ancienne réservation identifiée par 
 
 function chargerSuccesPaiement() {
   const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
-  const debut = source.indexOf('function tentativeExigeConsommationFlash');
-  const fin = source.indexOf('function codeTransactionFirestore');
-  assert.ok(debut > 0 && fin > debut);
   const statuts = source.slice(
     source.indexOf('const STATUTS_PAYABLES'),
     source.indexOf('const STATUTS_COMMANDE')
   );
+  assert.ok(statuts.includes('const STATUTS_PAYABLES'));
   const estStatutPayable = new Function(
     `${statuts}\nreturn function estStatutPayable(statut) { return STATUTS_PAYABLES.includes(String(statut || '').trim().toLowerCase()); };`
   )();
-  return new Function(
-    'normaliserGroupesReservation',
-    'deciderConsommationFlash',
-    'revaliderFlashTransaction',
-    'estStatutPayable',
-    'FieldValue',
-    'preparerEtatProjection',
-    `${source.slice(debut, fin)}\nreturn transactionPaymentIntentSucceeded;`
-  )(
+  return creerServiceTransactionsPaiement({
+    FieldValue: fieldValueTest,
+    lirePaymentIntentStripe: async () => {
+      throw new Error('lecture Stripe non utilisée dans ce test');
+    },
+    classerErreurLectureStripe: () => 'definitif',
+    stripeSimule: false,
+    estStatutPayable,
     normaliserGroupesReservation,
     deciderConsommationFlash,
-    revaliderFlashTransaction,
-    estStatutPayable,
-    fieldValueTest,
-    preparerEtatProjection
-  );
+    deciderLiberationFlash,
+    preparerEtatProjection,
+  }).transactionPaymentIntentSucceeded;
 }
 
 const traiterSuccesPaiement = chargerSuccesPaiement();
 
 function chargerAnnulationPaiement() {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
-  const debut = source.indexOf('function tentativeExigeConsommationFlash');
-  const fin = source.indexOf('function codeTransactionFirestore');
-  assert.ok(debut > 0 && fin > debut);
-  return new Function(
-    'normaliserGroupesReservation',
-    'deciderLiberationFlash',
-    'revaliderFlashTransaction',
-    'FieldValue',
-    'preparerEtatProjection',
-    `${source.slice(debut, fin)}\nreturn transactionPaymentIntentCanceled;`
-  )(
+  return creerServiceTransactionsPaiement({
+    FieldValue: fieldValueTest,
+    lirePaymentIntentStripe: async () => {
+      throw new Error('lecture Stripe non utilisée dans ce test');
+    },
+    classerErreurLectureStripe: () => 'definitif',
+    stripeSimule: false,
+    estStatutPayable: () => false,
     normaliserGroupesReservation,
+    deciderConsommationFlash,
     deciderLiberationFlash,
-    revaliderFlashTransaction,
-    fieldValueTest,
-    preparerEtatProjection
-  );
+    preparerEtatProjection,
+  }).transactionPaymentIntentCanceled;
 }
 
 const traiterAnnulationPaiement = chargerAnnulationPaiement();
@@ -4385,22 +4389,19 @@ function chargerAbsenceCreationStripe() {
 }
 
 function chargerEchecCreationStripe() {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
-  const debut = source.indexOf('function tentativeExigeConsommationFlash');
-  const fin = source.indexOf('function codeTransactionFirestore');
-  assert.ok(debut > 0 && fin > debut);
-  return new Function(
-    'normaliserGroupesReservation',
-    'deciderLiberationFlash',
-    'FieldValue',
-    'preparerEtatProjection',
-    `${source.slice(debut, fin)}\nreturn transactionEchecCreationStripe;`
-  )(
+  return creerServiceTransactionsPaiement({
+    FieldValue: fieldValueTest,
+    lirePaymentIntentStripe: async () => {
+      throw new Error('lecture Stripe non utilisée dans ce test');
+    },
+    classerErreurLectureStripe: () => 'definitif',
+    stripeSimule: false,
+    estStatutPayable: () => false,
     normaliserGroupesReservation,
+    deciderConsommationFlash,
     deciderLiberationFlash,
-    fieldValueTest,
-    preparerEtatProjection
-  );
+    preparerEtatProjection,
+  }).transactionEchecCreationStripe;
 }
 
 const absenceCreationStripe = chargerAbsenceCreationStripe();
@@ -4882,18 +4883,19 @@ test('une commande sans flash ne libère pas une ancienne réservation protégé
 });
 
 function chargerFinalisationPaiement() {
-  const source = fs.readFileSync(path.join(dossier, 'server.js'), 'utf8');
-  const debut = source.indexOf('function identifiantsGroupesConformes');
-  const fin = source.indexOf('function codeTransactionFirestore');
-  assert.ok(debut > 0 && fin > debut);
-  return new Function(
-    'normaliserGroupesReservation',
-    'FieldValue',
-    `${source.slice(debut, fin)}\nreturn transactionFinaliserCreationPaymentIntent;`
-  )(
+  return creerServiceTransactionsPaiement({
+    FieldValue: { delete() { return null; } },
+    lirePaymentIntentStripe: async () => {
+      throw new Error('lecture Stripe non utilisée dans ce test');
+    },
+    classerErreurLectureStripe: () => 'definitif',
+    stripeSimule: false,
+    estStatutPayable: () => false,
     normaliserGroupesReservation,
-    { delete() { return null; } }
-  );
+    deciderConsommationFlash,
+    deciderLiberationFlash,
+    preparerEtatProjection,
+  }).transactionFinaliserCreationPaymentIntent;
 }
 
 const traiterFinalisationPaiement = chargerFinalisationPaiement();
