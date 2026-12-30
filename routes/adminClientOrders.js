@@ -1,4 +1,9 @@
 const express = require("express");
+const { AggregateField } = require("firebase-admin/firestore");
+const {
+  STATUTS_CHIFFRE_AFFAIRES,
+  chiffreAffairesDepuisCumulCentimes,
+} = require("../adminStats");
 
 function creerRouteurAdminClientOrders({
   db,
@@ -271,6 +276,79 @@ function creerRouteurAdminClientOrders({
         .json({ error: "Impossible de récupérer les commandes du client" });
     }
   });
+
+  router.get(
+    "/admin/users/:uid/commercial-summary",
+    requireAdmin,
+    async (req, res) => {
+      try {
+        const uid = identifiantClientAdmin(req.params.uid);
+        if (!uid) {
+          return res.status(400).json({ error: "Identifiant client invalide" });
+        }
+
+        if (!db) {
+          return res.status(503).json({ error: "Firestore indisponible" });
+        }
+
+        const commandesClient = db
+          .collection("commandes")
+          .where("userId", "==", uid);
+
+        const [
+          totalAgg,
+          payeesAgg,
+          expedieesAgg,
+          livreesAgg,
+          annuleesAgg,
+          enAttenteAgg,
+          caAgg,
+        ] = await Promise.all([
+          commandesClient.count().get(),
+          commandesClient.where("statut", "==", "payée").count().get(),
+          commandesClient.where("statut", "==", "expédiée").count().get(),
+          commandesClient.where("statut", "==", "livrée").count().get(),
+          commandesClient.where("statut", "==", "annulée").count().get(),
+          commandesClient
+            .where("statut", "not-in", [
+              "payée",
+              "expédiée",
+              "livrée",
+              "annulée",
+            ])
+            .count()
+            .get(),
+          commandesClient
+            .where("statut", "in", STATUTS_CHIFFRE_AFFAIRES)
+            .aggregate({
+              totalCA: AggregateField.sum("montantRecalcule"),
+            })
+            .get(),
+        ]);
+
+        return res.json({
+          success: true,
+          userId: uid,
+          summary: {
+            chiffreAffaires: chiffreAffairesDepuisCumulCentimes(
+              caAgg.data().totalCA,
+            ),
+            commandesPayees: payeesAgg.data().count,
+            commandesExpediees: expedieesAgg.data().count,
+            commandesLivrees: livreesAgg.data().count,
+            commandesAnnulees: annuleesAgg.data().count,
+            commandesEnAttente: enAttenteAgg.data().count,
+            totalCommandes: totalAgg.data().count,
+          },
+        });
+      } catch (error) {
+        console.error("Erreur résumé commercial client admin:", error);
+        return res.status(500).json({
+          error: "Impossible de charger le résumé commercial du client",
+        });
+      }
+    },
+  );
 
   return router;
 }
