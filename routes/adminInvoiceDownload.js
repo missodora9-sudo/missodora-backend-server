@@ -1,4 +1,5 @@
 const express = require("express");
+const { statutFactureTelechargeable } = require("../factures");
 
 function repondreErreurTelechargementFacture(res, error) {
   if (res.headersSent) return true;
@@ -75,7 +76,10 @@ function creerRouteurAdminInvoiceDownload({
 
         const commande = commandeSnap.data();
 
-        if (commande.statut !== "payée" || !commande.stripePaymentIntentId) {
+        if (
+          !statutFactureTelechargeable(commande.statut) ||
+          !commande.stripePaymentIntentId
+        ) {
           return res.status(409).json({ error: "Commande non payée" });
         }
 

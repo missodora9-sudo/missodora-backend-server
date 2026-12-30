@@ -381,6 +381,33 @@ async function lireDocument(collection, id) {
   return snap.exists ? snap.data() : null;
 }
 
+async function listerAudits(cible) {
+  const snaps = await db.collection('admin_audit_log')
+    .where('targetId', '==', cible)
+    .get();
+  return snaps.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+}
+
+async function lireCompteurAnnee(annee) {
+  const snap = await db.collection('facturation').doc(`compteur_${annee}`).get();
+  return snap.exists ? serialiser(snap.data()) : null;
+}
+
+function assertPdf(reponse) {
+  assert.equal(reponse.status, 200, `HTTP ${reponse.status}`);
+  assert.equal(
+    String(reponse.contentType || '').toLowerCase().includes('application/pdf'),
+    true,
+    `contentType=${reponse.contentType}`,
+  );
+  assert.equal(
+    reponse.buffer.length > 0
+      && reponse.buffer.subarray(0, 4).toString('latin1') === '%PDF',
+    true,
+    `taille=${reponse.buffer.length}`,
+  );
+}
+
 function corpsCommandePayee({ uid, email, extras = {} }) {
   return {
     userId: uid,
@@ -526,7 +553,18 @@ try {
   const commandeImpayeeId = `tidl${suffixe}-impayee`;
   const commandeAbsenteId = `tidl${suffixe}-absente`;
   const commandeFichierManquantId = `tidl${suffixe}-manquant`;
+  const commandeAdminId = `tidl${suffixe}-admin-statuts`;
+  const commandeAttenteValideId = `tidl${suffixe}-attente-valide`;
+  const commandeAnnuleeId = `tidl${suffixe}-annulee`;
+  const commandeInconnuId = `tidl${suffixe}-inconnu`;
+  const commandeExpedieeSansPiId = `tidl${suffixe}-exp-sans-pi`;
+  const commandeExpedieeSansDetailId = `tidl${suffixe}-exp-sans-detail`;
+  const commandeExpedieeMontantId = `tidl${suffixe}-exp-montant`;
+  const commandeExpedieeClientId = `tidl${suffixe}-exp-client`;
   const uidAdmin = `tidladm${suffixe}`;
+  let factureReadySerialisee = null;
+  let compteurApresGeneration = null;
+  let anneeCompteur = null;
 
   const tokenA = await jetonAvecGeneration(uidA, emailA);
   const tokenB = await jetonAvecGeneration(uidB, emailB);
@@ -640,6 +678,71 @@ try {
     assert.equal(apresFacture, avantFacture);
   });
 
+  await ecrireCommande(commandeAdminId, corpsCommandePayee({ uid: uidA, email: emailA }));
+  docsAuditCibles.push(commandeAdminId);
+  await ecrireCommande(
+    commandeAttenteValideId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'en_attente' },
+    }),
+  );
+  docsAuditCibles.push(commandeAttenteValideId);
+  await ecrireCommande(
+    commandeAnnuleeId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'annulée' },
+    }),
+  );
+  docsAuditCibles.push(commandeAnnuleeId);
+  await ecrireCommande(
+    commandeInconnuId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'inconnu' },
+    }),
+  );
+  docsAuditCibles.push(commandeInconnuId);
+  await ecrireCommande(
+    commandeExpedieeSansPiId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'expédiée', stripePaymentIntentId: '' },
+    }),
+  );
+  docsAuditCibles.push(commandeExpedieeSansPiId);
+  await ecrireCommande(
+    commandeExpedieeSansDetailId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'expédiée', detailFacturation: [] },
+    }),
+  );
+  docsAuditCibles.push(commandeExpedieeSansDetailId);
+  await ecrireCommande(
+    commandeExpedieeMontantId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'expédiée', montantRecalcule: 0 },
+    }),
+  );
+  docsAuditCibles.push(commandeExpedieeMontantId);
+  await ecrireCommande(
+    commandeExpedieeClientId,
+    corpsCommandePayee({
+      uid: uidA,
+      email: emailA,
+      extras: { statut: 'expédiée' },
+    }),
+  );
+
   await verifierAsync('telechargement PDF par le proprietaire', async () => {
     const reponse = await telechargerFacture(tokenA, commandePayeeId);
     assert.equal(reponse.status, 200, `HTTP ${reponse.status}`);
@@ -665,6 +768,135 @@ try {
       true,
       `content-disposition=${reponse.contentDisposition}`,
     );
+  });
+
+  await verifierAsync('admin payee : PDF et facture ready reutilisee', async () => {
+    const auditsAvant = await listerAudits(commandeAdminId);
+    const reponse = await telechargerFactureAdmin(tokenAdmin, commandeAdminId);
+    assertPdf(reponse);
+    const facture = await lireDocument('factures', commandeAdminId);
+    assert.ok(facture, 'facture absente apres telechargement admin');
+    docsFacturesCrees.push(commandeAdminId);
+    assert.equal(facture.uid, uidA);
+    assert.equal(facture.orderId, commandeAdminId);
+    assert.equal(facture.status, 'ready');
+    assert.match(String(facture.invoiceNumber || ''), /^FAC-\d{4}-\d{6}$/);
+    assert.equal(facture.amountCents, 14999);
+    assert.equal(
+      reponse.contentDisposition.includes(`${facture.invoiceNumber}.pdf`),
+      true,
+      `content-disposition=${reponse.contentDisposition}`,
+    );
+    factureReadySerialisee = serialiser(facture);
+    anneeCompteur = facture.year;
+    compteurApresGeneration = await lireCompteurAnnee(anneeCompteur);
+    const audits = await listerAudits(commandeAdminId);
+    const idsAvant = new Set(auditsAvant.map((audit) => audit.id));
+    const nouveaux = audits.filter((audit) => !idsAvant.has(audit.id));
+    assert.equal(nouveaux.length, 1);
+    assert.equal(nouveaux[0].action, 'admin_download_invoice');
+    assert.equal(nouveaux[0].actorUid, uidAdmin);
+    assert.equal(nouveaux[0].targetId, commandeAdminId);
+    assert.equal(nouveaux[0].meta?.userId, uidA);
+  });
+
+  await verifierAsync('admin payee : second telechargement immuable', async () => {
+    const auditsAvant = await listerAudits(commandeAdminId);
+    const reponse = await telechargerFactureAdmin(tokenAdmin, commandeAdminId);
+    assertPdf(reponse);
+    assert.equal(serialiser(await lireDocument('factures', commandeAdminId)), factureReadySerialisee);
+    assert.equal(await lireCompteurAnnee(anneeCompteur), compteurApresGeneration);
+    const audits = await listerAudits(commandeAdminId);
+    const idsAvant = new Set(auditsAvant.map((audit) => audit.id));
+    assert.equal(audits.filter((audit) => !idsAvant.has(audit.id)).length, 1);
+    assert.equal(
+      audits.filter((audit) => !idsAvant.has(audit.id))[0].action,
+      'admin_download_invoice',
+    );
+  });
+
+  await verifierAsync('admin expediee : PDF sans mutation de facture ready', async () => {
+    await db.collection('commandes').doc(commandeAdminId).update({ statut: 'expédiée' });
+    const auditsAvant = await listerAudits(commandeAdminId);
+    const reponse = await telechargerFactureAdmin(tokenAdmin, commandeAdminId);
+    assertPdf(reponse);
+    assert.equal(serialiser(await lireDocument('factures', commandeAdminId)), factureReadySerialisee);
+    assert.equal(await lireCompteurAnnee(anneeCompteur), compteurApresGeneration);
+    const audits = await listerAudits(commandeAdminId);
+    const idsAvant = new Set(auditsAvant.map((audit) => audit.id));
+    const nouveaux = audits.filter((audit) => !idsAvant.has(audit.id));
+    assert.equal(nouveaux.length, 1);
+    assert.equal(nouveaux[0].actorUid, uidAdmin);
+    assert.equal(nouveaux[0].meta?.userId, uidA);
+  });
+
+  await verifierAsync('admin livree : PDF sans mutation de facture ready', async () => {
+    await db.collection('commandes').doc(commandeAdminId).update({ statut: 'livrée' });
+    const auditsAvant = await listerAudits(commandeAdminId);
+    const reponse = await telechargerFactureAdmin(tokenAdmin, commandeAdminId);
+    assertPdf(reponse);
+    assert.equal(serialiser(await lireDocument('factures', commandeAdminId)), factureReadySerialisee);
+    assert.equal(await lireCompteurAnnee(anneeCompteur), compteurApresGeneration);
+    const audits = await listerAudits(commandeAdminId);
+    const idsAvant = new Set(auditsAvant.map((audit) => audit.id));
+    assert.equal(audits.filter((audit) => !idsAvant.has(audit.id)).length, 1);
+    assert.equal(
+      audits.filter((audit) => !idsAvant.has(audit.id))[0].action,
+      'admin_download_invoice',
+    );
+  });
+
+  async function assertRefusAdminSansAudit(commandeId, erreurAttendue) {
+    const avantCommande = serialiser(await lireDocument('commandes', commandeId));
+    const avantFacture = await lireDocument('factures', commandeId);
+    const auditsAvant = await listerAudits(commandeId);
+    const reponse = await telechargerFactureAdmin(tokenAdmin, commandeId);
+    const apresCommande = serialiser(await lireDocument('commandes', commandeId));
+    const apresFacture = await lireDocument('factures', commandeId);
+    const auditsApres = await listerAudits(commandeId);
+    assert.equal(reponse.status, 409, `HTTP ${reponse.status}`);
+    assert.equal(reponse.json?.error, erreurAttendue);
+    assert.equal(apresCommande, avantCommande);
+    assert.equal(serialiser(apresFacture), serialiser(avantFacture));
+    assert.equal(auditsApres.length, auditsAvant.length);
+    assert.equal(auditsApres.length, 0);
+  }
+
+  await verifierAsync('admin en_attente : 409 sans audit', async () => {
+    await assertRefusAdminSansAudit(commandeAttenteValideId, 'Commande non payée');
+  });
+
+  await verifierAsync('admin annulee : 409 sans audit', async () => {
+    await assertRefusAdminSansAudit(commandeAnnuleeId, 'Commande non payée');
+  });
+
+  await verifierAsync('admin statut inconnu : 409 sans audit', async () => {
+    await assertRefusAdminSansAudit(commandeInconnuId, 'Commande non payée');
+  });
+
+  await verifierAsync('admin expediee sans PaymentIntent : 409 sans audit', async () => {
+    await assertRefusAdminSansAudit(commandeExpedieeSansPiId, 'Commande non payée');
+  });
+
+  await verifierAsync('admin expediee sans detailFacturation : 409 sans audit', async () => {
+    await assertRefusAdminSansAudit(commandeExpedieeSansDetailId, 'Données de facture indisponibles');
+  });
+
+  await verifierAsync('admin expediee montant invalide : 409 sans audit', async () => {
+    await assertRefusAdminSansAudit(commandeExpedieeMontantId, 'Données de facture indisponibles');
+  });
+
+  await verifierAsync('client expediee : 409 non regression', async () => {
+    const avantCommande = serialiser(await lireDocument('commandes', commandeExpedieeClientId));
+    const avantFacture = await lireDocument('factures', commandeExpedieeClientId);
+    const reponse = await telechargerFacture(tokenA, commandeExpedieeClientId);
+    const apresCommande = serialiser(await lireDocument('commandes', commandeExpedieeClientId));
+    const apresFacture = await lireDocument('factures', commandeExpedieeClientId);
+    assert.equal(reponse.status, 409, `HTTP ${reponse.status}`);
+    assert.equal(reponse.json?.error, 'Commande non payée');
+    assert.equal(apresCommande, avantCommande);
+    assert.equal(avantFacture, null);
+    assert.equal(apresFacture, null);
   });
 
   await verifierAsync('refus d un autre utilisateur : 404 sans mutation', async () => {

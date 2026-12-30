@@ -23,6 +23,16 @@ function texte(value, fallback = '-') {
   return result || fallback;
 }
 
+const STATUTS_FACTURE_TELECHARGEABLE = Object.freeze([
+  'payée',
+  'expédiée',
+  'livrée',
+]);
+
+function statutFactureTelechargeable(statut) {
+  return STATUTS_FACTURE_TELECHARGEABLE.includes(String(statut || ''));
+}
+
 
 function genererPDF({
   numeroFacture,
@@ -457,7 +467,7 @@ function creerServiceFactures({
       throw new Error('Commande non autorisée pour cet utilisateur.');
     }
 
-    if (commande.statut !== 'payée') {
+    if (!statutFactureTelechargeable(commande.statut)) {
       throw new Error('La commande doit être payée.');
     }
 	
@@ -969,4 +979,6 @@ fichierCreeParCetteTentative = fichier.id;
 
 module.exports = {
   creerServiceFactures,
+  STATUTS_FACTURE_TELECHARGEABLE,
+  statutFactureTelechargeable,
 };

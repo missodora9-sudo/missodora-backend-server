@@ -144,7 +144,7 @@ async function avecServeur(app, fn) {
   const adresse = serveur.address();
   const url = `http://127.0.0.1:${adresse.port}`;
   try {
-    await fn(url);
+    return await fn(url);
   } finally {
     await new Promise((resolve, reject) => {
       serveur.close((erreur) => (erreur ? reject(erreur) : resolve()));
@@ -167,6 +167,54 @@ const commandePayee = {
   montantRecalcule: 1000,
   reductionAppliquee: 0,
 };
+
+function commandeAvecStatut(statut, extras = {}) {
+  return { ...commandePayee, statut, ...extras };
+}
+
+function serviceFactureCapturant(compteur) {
+  return {
+    async assurerFacture() {
+      compteur.assurer += 1;
+      return factureReady();
+    },
+    async telechargerFacture(_commandeId, _uid, res) {
+      compteur.telecharger += 1;
+      res.setHeader('Content-Type', 'application/pdf');
+      res.end(Buffer.from('%PDF-1.4'));
+      return true;
+    },
+  };
+}
+
+async function fetchAdminFacture(commande, { serviceFactures, logAdminActionStrict } = {}) {
+  const app = express();
+  app.use(
+    creerRouteurAdminInvoiceDownload({
+      db: dbCommande(commande),
+      serviceFactures,
+      requireAdmin(req, _res, next) {
+        req.adminUid = 'admin-1';
+        next();
+      },
+      logAdminActionStrict,
+    }),
+  );
+  return avecServeur(app, async (url) => {
+    const reponse = await fetch(`${url}/admin/factures/cmd-1/telecharger`);
+    const buffer = Buffer.from(await reponse.arrayBuffer());
+    let json = null;
+    const contentType = String(reponse.headers.get('content-type') || '');
+    if (contentType.toLowerCase().includes('application/json')) {
+      try {
+        json = JSON.parse(buffer.toString('utf8'));
+      } catch {
+        json = null;
+      }
+    }
+    return { status: reponse.status, json, buffer, contentType };
+  });
+}
 
 function dbCommande(commande) {
   return {
@@ -707,6 +755,55 @@ await verifierAsync('route : pas de JSON si en-tetes deja envoyes', async () => 
     assert.equal(buffer.subarray(0, 4).toString('latin1'), '%PDF');
     assert.equal(contentType.toLowerCase().includes('application/json'), false);
   });
+});
+
+await verifierAsync('route admin : payee expediee livree appellent assurerFacture', async () => {
+  for (const statut of ['payée', 'expédiée', 'livrée']) {
+    const compteur = { assurer: 0, telecharger: 0, audit: 0 };
+    const reponse = await fetchAdminFacture(commandeAvecStatut(statut), {
+      serviceFactures: serviceFactureCapturant(compteur),
+      async logAdminActionStrict() {
+        compteur.audit += 1;
+      },
+    });
+    assert.equal(reponse.status, 200, `${statut} HTTP ${reponse.status}`);
+    assert.equal(reponse.contentType.toLowerCase().includes('application/pdf'), true);
+    assert.equal(reponse.buffer.subarray(0, 4).toString('latin1'), '%PDF');
+    assert.equal(compteur.audit, 1, `${statut} audit=${compteur.audit}`);
+    assert.equal(compteur.assurer, 1, `${statut} assurer=${compteur.assurer}`);
+    assert.equal(compteur.telecharger, 1, `${statut} telecharger=${compteur.telecharger}`);
+  }
+});
+
+await verifierAsync('route admin : statuts refuses sans assurerFacture ni audit', async () => {
+  for (const statut of ['en_attente', 'annulée', 'inconnu', '']) {
+    const compteur = { assurer: 0, telecharger: 0, audit: 0 };
+    const reponse = await fetchAdminFacture(commandeAvecStatut(statut), {
+      serviceFactures: serviceFactureCapturant(compteur),
+      async logAdminActionStrict() {
+        compteur.audit += 1;
+      },
+    });
+    assert.equal(reponse.status, 409, `${statut || '(vide)'} HTTP ${reponse.status}`);
+    assert.equal(reponse.json?.error, 'Commande non payée');
+    assert.equal(compteur.audit, 0, `${statut || '(vide)'} audit=${compteur.audit}`);
+    assert.equal(compteur.assurer, 0, `${statut || '(vide)'} assurer=${compteur.assurer}`);
+    assert.equal(compteur.telecharger, 0);
+  }
+});
+
+await verifierAsync('route admin : audit echoue bloque assurerFacture', async () => {
+  const compteur = { assurer: 0, telecharger: 0 };
+  const reponse = await fetchAdminFacture(commandeAvecStatut('expédiée'), {
+    serviceFactures: serviceFactureCapturant(compteur),
+    async logAdminActionStrict() {
+      throw new Error('AUDIT_KO');
+    },
+  });
+  assert.equal(reponse.status, 503);
+  assert.equal(reponse.json?.error, 'Audit indisponible, action refusée');
+  assert.equal(compteur.assurer, 0);
+  assert.equal(compteur.telecharger, 0);
 });
 
 const reussis = resultats.filter((item) => item.ok).length;
