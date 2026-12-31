@@ -961,6 +961,25 @@ function claimsJetonContredisentAuth(req, claimsAuth) {
   return false;
 }
 
+function claimIdentitePresent(valeur) {
+  if (valeur == null || valeur === false) return false;
+  if (typeof valeur === "string") return valeur.trim() !== "";
+  return true;
+}
+
+function claimsBloquentExceptionCompteVierge(req, claimsAuth) {
+  const claimsAuthComplets = (claimsAuth && claimsAuth.claims) || {};
+  const claimsJeton = req.claims || {};
+  return (
+    claimIdentitePresent(claimsAuth && claimsAuth.generation) ||
+    claimIdentitePresent(claimsAuth && claimsAuth.incarnation) ||
+    claimIdentitePresent(claimsAuthComplets.missodoraSuppression) ||
+    claimIdentitePresent(req.missodoraGeneration) ||
+    claimIdentitePresent(req.missodoraIncarnation) ||
+    claimIdentitePresent(claimsJeton.missodoraSuppression)
+  );
+}
+
 function preuveAuthGeneration(generationDoc, claimsAuth) {
   if (!generationDoc || !claimsAuth) return false;
   if (
@@ -4268,7 +4287,27 @@ async function attendre(ms) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function initialiserGenerationAvecPreuveAuth(uid, creationTime) {
+async function initialiserGenerationAvecPreuveAuth(
+  uid,
+  creationTime,
+  options = {},
+) {
+  if (options.exigerCompteVierge === true) {
+    const claimsAuth = await lireClaimsAuthGeneration(uid);
+    if (String(claimsAuth.creationTime || "") !== String(creationTime || "")) {
+      const error = new Error("IDENTITE_INCOMPLETE");
+      error.code = "IDENTITE_INCOMPLETE";
+      throw error;
+    }
+    return moduleSessionsInvitees.initialiserGenerationCompte({
+      uid,
+      creationTime,
+      claimGenerationAuth: "",
+      claimIncarnationAuth: "",
+      autoriserOrphelinSansPreuve: false,
+      exigerCompteVierge: true,
+    });
+  }
   let autoriserOrphelinSansPreuve = false;
   for (let essai = 0; essai < 30; essai += 1) {
     let claimsAuth = await lireClaimsAuthGeneration(uid);
@@ -4355,7 +4394,8 @@ app.post("/account/generation", requireUser, async (req, res) => {
       });
     }
     const preuve = preuveDatesIdentite(req.authTime, identite.creationTime);
-    if (!preuve.ok) {
+    const exceptionCompteVierge = preuve.code === "AUTH_DATE_AMBIGUE";
+    if (!preuve.ok && !exceptionCompteVierge) {
       return res.status(409).json({
         error: "La preuve d'identité est insuffisante.",
         code: preuve.code,
@@ -4363,6 +4403,12 @@ app.post("/account/generation", requireUser, async (req, res) => {
     }
 
     const claimsAuthAvant = await lireClaimsAuthGeneration(req.uid);
+    if (exceptionCompteVierge && claimsBloquentExceptionCompteVierge(req, claimsAuthAvant)) {
+      return res.status(409).json({
+        error: "La preuve d'identité est insuffisante.",
+        code: "AUTH_DATE_AMBIGUE",
+      });
+    }
     if (claimsJetonContredisentAuth(req, claimsAuthAvant)) {
       return res.status(403).json({
         error: "Le jeton ne correspond pas aux claims Auth actuels.",
@@ -4375,6 +4421,7 @@ app.post("/account/generation", requireUser, async (req, res) => {
       resultat = await initialiserGenerationAvecPreuveAuth(
         req.uid,
         identite.creationTime,
+        { exigerCompteVierge: exceptionCompteVierge === true },
       );
     } catch (generationError) {
       const code =

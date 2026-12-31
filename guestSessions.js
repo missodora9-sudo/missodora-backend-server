@@ -5,6 +5,7 @@ const COLLECTION_INDEX_COMMANDES = 'commandes_sessions_invitees';
 const COLLECTION_LIMITES = 'limites_sessions_invitees';
 const COLLECTION_GENERATIONS = 'generations_identites';
 const COLLECTION_GENERATIONS_ACTIVES = 'generations_actives';
+const COLLECTION_VERROUS_SUPPRESSION = 'suppressions_en_cours';
 const COLLECTION_CLES_COMMANDES_COMPTE = 'cles_commandes_compte';
 const CHAMPS_CORPS_COMMANDE_COMPTE = new Set(['clientOrderKey', 'articles']);
 const ETAT_GENERATION_ACTIVE = 'active';
@@ -134,6 +135,7 @@ function creerModuleSessionsInvitees({
     claimGenerationAuth = '',
     claimIncarnationAuth = '',
     autoriserOrphelinSansPreuve = false,
+    exigerCompteVierge = false,
   }) {
     if (!uid || !creationTime) {
       throw erreurGeneration('IDENTITE_INCOMPLETE');
@@ -141,9 +143,17 @@ function creerModuleSessionsInvitees({
     const refActive = refGenerationActive(uid);
     return db.runTransaction(async (transaction) => {
       const snap = await transaction.get(refActive);
+      if (exigerCompteVierge === true) {
+        const snapVerrou = await transaction.get(
+          db.collection(COLLECTION_VERROUS_SUPPRESSION).doc(String(uid)),
+        );
+        if (snap.exists || snapVerrou.exists) {
+          throw erreurGeneration('COMPTE_NON_VIERGE');
+        }
+      }
       let historiquePrecedente = null;
       let generationPrecedente = '';
-      if (snap.exists) {
+      if (exigerCompteVierge !== true && snap.exists) {
         const data = snap.data() || {};
         if (String(data.uid || '') !== String(uid) || !generationValide(data.generation)) {
           throw erreurGeneration('GENERATION_INCOHERENTE');

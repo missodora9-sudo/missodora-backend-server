@@ -112,6 +112,51 @@ async function attendreCreationDistincte(uid) {
   }
 }
 
+async function obtenirJetonAuthDateAmbigue(prefixe, claimsInitiaux = null) {
+  for (let essai = 0; essai < 40; essai += 1) {
+    const uid = `${prefixe}-${essai}`;
+    await auth.createUser({ uid, email: `${uid}@test.local` });
+    if (claimsInitiaux) {
+      await auth.setCustomUserClaims(uid, claimsInitiaux);
+    }
+    const creation = (await auth.getUser(uid)).metadata.creationTime;
+    const token = await jetonPour(uid, `${uid}@test.local`);
+    const charge = decoderChargeUtile(token);
+    const creationSeconde = Math.floor(Date.parse(creation) / 1000);
+    if (Number(charge.auth_time) === creationSeconde) {
+      return { uid, token, creation, charge };
+    }
+  }
+  arret(`impossible d obtenir un jeton AUTH_DATE_AMBIGUE pour ${prefixe}`);
+}
+
+async function compterHistoriqueUid(uid) {
+  const snap = await db.collection('generations_identites').where('uid', '==', uid).get();
+  return snap.size;
+}
+
+async function poserGenerationActive(uid, etat, creationTime) {
+  const generation = `${etat === 'supprimee' ? 'aa' : '11'}`.repeat(32);
+  const incarnation = `${etat === 'supprimee' ? 'bb' : '22'}`.repeat(32);
+  await db.collection('generations_actives').doc(uid).set({
+    uid,
+    generation,
+    incarnation,
+    etat,
+    creationTime: String(creationTime || ''),
+    claimEcrit: true,
+  });
+  await db.collection('generations_identites').doc(generation).set({
+    uid,
+    generation,
+    incarnation,
+    etat,
+    creationTime: String(creationTime || ''),
+    claimEcrit: true,
+  });
+  return { generation, incarnation };
+}
+
 async function jetonAvecGeneration(uid, email) {
   try {
     await auth.getUser(uid);
@@ -2604,25 +2649,314 @@ try {
     `init=${initAdmin.status}`,
   );
 
-  let refusAmbigu = null;
-  for (let essai = 0; essai < 40; essai += 1) {
-    const uidAmbigu = `invite-ambigu-${suffixeSuppression}-${essai}`;
-    await auth.createUser({ uid: uidAmbigu, email: `${uidAmbigu}@test.local` });
-    const creationAmbigu = (await auth.getUser(uidAmbigu)).metadata.creationTime;
-    const tokenAmbiguDate = await jetonPour(uidAmbigu, `${uidAmbigu}@test.local`);
-    const chargeAmbigu = decoderChargeUtile(tokenAmbiguDate);
-    const creationSeconde = Math.floor(Date.parse(creationAmbigu) / 1000);
-    if (Number(chargeAmbigu.auth_time) === creationSeconde) {
-      refusAmbigu = await appel('POST', '/account/generation', { token: tokenAmbiguDate, body: {} });
-      break;
-    }
-  }
+  const ambiguVierge = await obtenirJetonAuthDateAmbigue(`invite-ambigu-vierge-${suffixeSuppression}`);
+  const initAmbiguVierge = await appel('POST', '/account/generation', {
+    token: ambiguVierge.token,
+    body: {},
+  });
+  const generationAmbiguVierge = await db.collection('generations_actives').doc(ambiguVierge.uid).get();
+  const claimsAmbiguVierge = (await auth.getUser(ambiguVierge.uid)).customClaims || {};
   noter(
-    'une date d authentification ambigue est refusee',
-    refusAmbigu
-      && refusAmbigu.status === 409
-      && refusAmbigu.json?.code === 'AUTH_DATE_AMBIGUE',
-    `status=${refusAmbigu?.status || ''} code=${refusAmbigu?.json?.code || ''}`,
+    'un compte vierge avec auth_time egal a creationTime initialise une generation',
+    initAmbiguVierge.status === 201
+      && initAmbiguVierge.json?.resultat === 'initialisee'
+      && initAmbiguVierge.json?.claimARenouveler === true
+      && generationAmbiguVierge.data()?.etat === 'active'
+      && generationAmbiguVierge.data()?.claimEcrit === true
+      && (await compterHistoriqueUid(ambiguVierge.uid)) === 1
+      && typeof claimsAmbiguVierge.missodoraGeneration === 'string'
+      && claimsAmbiguVierge.missodoraGeneration === generationAmbiguVierge.data()?.generation,
+    `status=${initAmbiguVierge.status} code=${initAmbiguVierge.json?.code || ''}`,
+  );
+
+  const ambiguConcurrent = await obtenirJetonAuthDateAmbigue(`invite-ambigu-conc-${suffixeSuppression}`);
+  const [initAmbiguConcA, initAmbiguConcB] = await Promise.all([
+    appel('POST', '/account/generation', { token: ambiguConcurrent.token, body: {} }),
+    appel('POST', '/account/generation', { token: ambiguConcurrent.token, body: {} }),
+  ]);
+  const generationAmbiguConc = await db.collection('generations_actives').doc(ambiguConcurrent.uid).get();
+  const historiquesAmbiguConc = await compterHistoriqueUid(ambiguConcurrent.uid);
+  const statutsAmbiguConc = [initAmbiguConcA.status, initAmbiguConcB.status].sort();
+  const codesAmbiguConc = [initAmbiguConcA, initAmbiguConcB].map((item) => item.json?.code || item.json?.resultat || '');
+  noter(
+    'deux POST ambigus concurrents ne creent qu une generation',
+    statutsAmbiguConc[0] === 201
+      && statutsAmbiguConc[1] === 409
+      && [initAmbiguConcA, initAmbiguConcB].some((item) => (
+        item.json?.code === 'COMPTE_NON_VIERGE' || item.json?.code === 'AUTH_DATE_AMBIGUE'
+      ))
+      && generationAmbiguConc.data()?.etat === 'active'
+      && historiquesAmbiguConc === 1,
+    `statuts=${statutsAmbiguConc.join('/')} codes=${codesAmbiguConc.join('/')} hist=${historiquesAmbiguConc}`,
+  );
+
+  const ambiguClaimEchec = await obtenirJetonAuthDateAmbigue(`invite-ambigu-claim-${suffixeSuppression}`);
+  const initAmbiguClaimEchec = await appel('POST', '/account/generation', {
+    token: ambiguClaimEchec.token,
+    body: {},
+    headers: { 'x-missodora-test-echec-claim-generation': '1' },
+  });
+  const generationAmbiguClaimEchec = await db.collection('generations_actives').doc(ambiguClaimEchec.uid).get();
+  const claimsAmbiguClaimEchec = (await auth.getUser(ambiguClaimEchec.uid)).customClaims || {};
+  const retryAmbiguClaim = await appel('POST', '/account/generation', {
+    token: ambiguClaimEchec.token,
+    body: {},
+  });
+  const generationAmbiguClaimRetry = await db.collection('generations_actives').doc(ambiguClaimEchec.uid).get();
+  const historiqueAmbiguClaim = await db.collection('generations_identites')
+    .doc(generationAmbiguClaimEchec.data()?.generation || '_')
+    .get();
+  noter(
+    'un echec de claim sur exception vierge n orpheline pas a la seconde tentative ambigue',
+    initAmbiguClaimEchec.status === 503
+      && initAmbiguClaimEchec.json?.code === 'CLAIM_GENERATION_INDISPONIBLE'
+      && generationAmbiguClaimEchec.exists
+      && generationAmbiguClaimEchec.data()?.claimEcrit !== true
+      && !claimsAmbiguClaimEchec.missodoraGeneration
+      && retryAmbiguClaim.status === 409
+      && retryAmbiguClaim.json?.code === 'COMPTE_NON_VIERGE'
+      && generationAmbiguClaimRetry.data()?.generation === generationAmbiguClaimEchec.data()?.generation
+      && historiqueAmbiguClaim.data()?.etat === 'active'
+      && (await compterHistoriqueUid(ambiguClaimEchec.uid)) === 1,
+    `echec=${initAmbiguClaimEchec.status} retry=${retryAmbiguClaim.status} code=${retryAmbiguClaim.json?.code || ''}`,
+  );
+
+  const ambiguActive = await obtenirJetonAuthDateAmbigue(`invite-ambigu-active-${suffixeSuppression}`);
+  const poseeActive = await poserGenerationActive(ambiguActive.uid, 'active', ambiguActive.creation);
+  const initAmbiguActive = await appel('POST', '/account/generation', {
+    token: ambiguActive.token,
+    body: {},
+  });
+  const generationAmbiguActive = await db.collection('generations_actives').doc(ambiguActive.uid).get();
+  noter(
+    'une generation active existante refuse l exception AUTH_DATE_AMBIGUE',
+    initAmbiguActive.status === 409
+      && initAmbiguActive.json?.code === 'COMPTE_NON_VIERGE'
+      && generationAmbiguActive.data()?.generation === poseeActive.generation
+      && generationAmbiguActive.data()?.etat === 'active'
+      && (await compterHistoriqueUid(ambiguActive.uid)) === 1,
+    `status=${initAmbiguActive.status} code=${initAmbiguActive.json?.code || ''}`,
+  );
+
+  const ambiguSupprimee = await obtenirJetonAuthDateAmbigue(`invite-ambigu-suppr-${suffixeSuppression}`);
+  const poseeSupprimee = await poserGenerationActive(ambiguSupprimee.uid, 'supprimee', ambiguSupprimee.creation);
+  const initAmbiguSupprimee = await appel('POST', '/account/generation', {
+    token: ambiguSupprimee.token,
+    body: {},
+  });
+  const generationAmbiguSupprimee = await db.collection('generations_actives').doc(ambiguSupprimee.uid).get();
+  noter(
+    'une generation supprimee refuse l exception AUTH_DATE_AMBIGUE',
+    initAmbiguSupprimee.status === 409
+      && initAmbiguSupprimee.json?.code === 'COMPTE_NON_VIERGE'
+      && generationAmbiguSupprimee.data()?.generation === poseeSupprimee.generation
+      && generationAmbiguSupprimee.data()?.etat === 'supprimee'
+      && (await compterHistoriqueUid(ambiguSupprimee.uid)) === 1,
+    `status=${initAmbiguSupprimee.status} code=${initAmbiguSupprimee.json?.code || ''}`,
+  );
+
+  const ambiguVerrou = await obtenirJetonAuthDateAmbigue(`invite-ambigu-verrou-${suffixeSuppression}`);
+  await db.collection('suppressions_en_cours').doc(ambiguVerrou.uid).set({
+    etat: 'terminee',
+    authCreationTime: ambiguVerrou.creation,
+    identiteRecreee: false,
+  });
+  const initAmbiguVerrou = await appel('POST', '/account/generation', {
+    token: ambiguVerrou.token,
+    body: {},
+  });
+  noter(
+    'un verrou terminee sans archive refuse l exception AUTH_DATE_AMBIGUE',
+    initAmbiguVerrou.status === 409
+      && initAmbiguVerrou.json?.code === 'COMPTE_NON_VIERGE'
+      && !(await db.collection('generations_actives').doc(ambiguVerrou.uid).get()).exists
+      && (await compterHistoriqueUid(ambiguVerrou.uid)) === 0,
+    `status=${initAmbiguVerrou.status} code=${initAmbiguVerrou.json?.code || ''}`,
+  );
+
+  const ambiguClaimGen = await obtenirJetonAuthDateAmbigue(`invite-ambigu-authgen-${suffixeSuppression}`);
+  await auth.setCustomUserClaims(ambiguClaimGen.uid, { missodoraGeneration: 'cc'.repeat(32) });
+  const initAmbiguClaimGen = await appel('POST', '/account/generation', {
+    token: ambiguClaimGen.token,
+    body: {},
+  });
+  noter(
+    'un claim Auth de generation refuse l exception AUTH_DATE_AMBIGUE',
+    initAmbiguClaimGen.status === 409
+      && initAmbiguClaimGen.json?.code === 'AUTH_DATE_AMBIGUE'
+      && !(await db.collection('generations_actives').doc(ambiguClaimGen.uid).get()).exists
+      && (await compterHistoriqueUid(ambiguClaimGen.uid)) === 0,
+    `status=${initAmbiguClaimGen.status} code=${initAmbiguClaimGen.json?.code || ''}`,
+  );
+
+  const ambiguClaimSuppr = await obtenirJetonAuthDateAmbigue(`invite-ambigu-authsup-${suffixeSuppression}`);
+  await auth.setCustomUserClaims(ambiguClaimSuppr.uid, { missodoraSuppression: 'marque-test' });
+  const initAmbiguClaimSuppr = await appel('POST', '/account/generation', {
+    token: ambiguClaimSuppr.token,
+    body: {},
+  });
+  noter(
+    'un claim Auth missodoraSuppression refuse l exception AUTH_DATE_AMBIGUE',
+    initAmbiguClaimSuppr.status === 409
+      && initAmbiguClaimSuppr.json?.code === 'AUTH_DATE_AMBIGUE'
+      && !(await db.collection('generations_actives').doc(ambiguClaimSuppr.uid).get()).exists
+      && (await compterHistoriqueUid(ambiguClaimSuppr.uid)) === 0,
+    `status=${initAmbiguClaimSuppr.status} code=${initAmbiguClaimSuppr.json?.code || ''}`,
+  );
+
+  const ambiguJwtGen = await obtenirJetonAuthDateAmbigue(`invite-ambigu-jwtgen-${suffixeSuppression}`, {
+    missodoraGeneration: 'dd'.repeat(32),
+    missodoraIncarnation: 'ee'.repeat(32),
+  });
+  await auth.setCustomUserClaims(ambiguJwtGen.uid, {});
+  const chargeJwtGen = decoderChargeUtile(ambiguJwtGen.token);
+  const initAmbiguJwtGen = await appel('POST', '/account/generation', {
+    token: ambiguJwtGen.token,
+    body: {},
+  });
+  noter(
+    'un JWT portant une generation refuse l exception AUTH_DATE_AMBIGUE',
+    typeof chargeJwtGen.missodoraGeneration === 'string'
+      && initAmbiguJwtGen.status === 409
+      && (initAmbiguJwtGen.json?.code === 'AUTH_DATE_AMBIGUE'
+        || initAmbiguJwtGen.json?.code === 'CLAIM_GENERATION_INVALIDE')
+      && !(await db.collection('generations_actives').doc(ambiguJwtGen.uid).get()).exists
+      && (await compterHistoriqueUid(ambiguJwtGen.uid)) === 0,
+    `status=${initAmbiguJwtGen.status} code=${initAmbiguJwtGen.json?.code || ''}`,
+  );
+
+  const ambiguJwtSuppr = await obtenirJetonAuthDateAmbigue(`invite-ambigu-jwtsup-${suffixeSuppression}`, {
+    missodoraSuppression: 'marque-jwt',
+  });
+  await auth.setCustomUserClaims(ambiguJwtSuppr.uid, {});
+  const chargeJwtSuppr = decoderChargeUtile(ambiguJwtSuppr.token);
+  const initAmbiguJwtSuppr = await appel('POST', '/account/generation', {
+    token: ambiguJwtSuppr.token,
+    body: {},
+  });
+  noter(
+    'un JWT portant missodoraSuppression refuse l exception AUTH_DATE_AMBIGUE',
+    Boolean(chargeJwtSuppr.missodoraSuppression)
+      && initAmbiguJwtSuppr.status === 409
+      && initAmbiguJwtSuppr.json?.code === 'AUTH_DATE_AMBIGUE'
+      && !(await db.collection('generations_actives').doc(ambiguJwtSuppr.uid).get()).exists
+      && (await compterHistoriqueUid(ambiguJwtSuppr.uid)) === 0,
+    `status=${initAmbiguJwtSuppr.status} code=${initAmbiguJwtSuppr.json?.code || ''}`,
+  );
+
+  const uidDateDistincte = `invite-date-distincte-${suffixeSuppression}`;
+  await auth.createUser({ uid: uidDateDistincte, email: `${uidDateDistincte}@test.local` });
+  await attendreCreationDistincte(uidDateDistincte);
+  const tokenDateDistincte = await jetonPour(uidDateDistincte, `${uidDateDistincte}@test.local`);
+  const chargeDateDistincte = decoderChargeUtile(tokenDateDistincte);
+  const creationDateDistincte = (await auth.getUser(uidDateDistincte)).metadata.creationTime;
+  const initDateDistincte = await appel('POST', '/account/generation', {
+    token: tokenDateDistincte,
+    body: {},
+  });
+  const generationDateDistincte = await db.collection('generations_actives').doc(uidDateDistincte).get();
+  noter(
+    'un compte vierge avec auth_time superieur a creationTime conserve le chemin historique',
+    Number(chargeDateDistincte.auth_time) > Math.floor(Date.parse(creationDateDistincte) / 1000)
+      && (initDateDistincte.status === 201 || initDateDistincte.status === 200)
+      && generationDateDistincte.data()?.etat === 'active'
+      && (await compterHistoriqueUid(uidDateDistincte)) === 1,
+    `status=${initDateDistincte.status} auth_time=${chargeDateDistincte.auth_time}`,
+  );
+
+  const uidAnterieur = `invite-jeton-anterieur-${suffixeSuppression}`;
+  await auth.createUser({ uid: uidAnterieur, email: `${uidAnterieur}@un.local` });
+  const tokenAnterieur = await jetonPour(uidAnterieur, `${uidAnterieur}@un.local`);
+  const creationAnterieure = (await auth.getUser(uidAnterieur)).metadata.creationTime;
+  await auth.deleteUser(uidAnterieur);
+  const limiteAnterieure = Date.now() + 4000;
+  while (Date.now() < limiteAnterieure && new Date().toUTCString() === creationAnterieure) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  await auth.createUser({ uid: uidAnterieur, email: `${uidAnterieur}@deux.local` });
+  const creationRecreee = (await auth.getUser(uidAnterieur)).metadata.creationTime;
+  const chargeAnterieure = decoderChargeUtile(tokenAnterieur);
+  const initAnterieur = await appel('POST', '/account/generation', {
+    token: tokenAnterieur,
+    body: {},
+  });
+  noter(
+    'un jeton anterieur au compte recree reste refuse',
+    Number(chargeAnterieure.auth_time) < Math.floor(Date.parse(creationRecreee) / 1000)
+      && initAnterieur.status === 409
+      && initAnterieur.json?.code === 'JETON_ANTERIEUR_AU_COMPTE'
+      && !(await db.collection('generations_actives').doc(uidAnterieur).get()).exists
+      && (await compterHistoriqueUid(uidAnterieur)) === 0,
+    `status=${initAnterieur.status} code=${initAnterieur.json?.code || ''}`,
+  );
+
+  const ambiguVerrouCours = await obtenirJetonAuthDateAmbigue(`invite-ambigu-verrou-cours-${suffixeSuppression}`);
+  await db.collection('suppressions_en_cours').doc(ambiguVerrouCours.uid).set({
+    etat: 'prete_pour_auth',
+    proprietaire: 'test-concurrent',
+  });
+  const initAmbiguVerrouCours = await appel('POST', '/account/generation', {
+    token: ambiguVerrouCours.token,
+    body: {},
+  });
+  noter(
+    'un verrou de suppression en cours n est pas contourne par l exception',
+    initAmbiguVerrouCours.status === 409
+      && initAmbiguVerrouCours.json?.code === 'COMPTE_NON_VIERGE'
+      && !(await db.collection('generations_actives').doc(ambiguVerrouCours.uid).get()).exists
+      && (await compterHistoriqueUid(ambiguVerrouCours.uid)) === 0
+      && (await db.collection('suppressions_en_cours').doc(ambiguVerrouCours.uid).get()).exists,
+    `status=${initAmbiguVerrouCours.status} code=${initAmbiguVerrouCours.json?.code || ''}`,
+  );
+
+  const uidRestException = `invite-rest-exception-${suffixeSuppression}`;
+  await auth.createUser({ uid: uidRestException, email: `${uidRestException}@test.local` });
+  await attendreCreationDistincte(uidRestException);
+  const tokenRestException = await jetonPour(uidRestException, `${uidRestException}@test.local`);
+  const restSansGen = await appel('POST', '/account/generation/restaurer', {
+    token: tokenRestException,
+    body: {},
+  });
+  noter(
+    'la restauration sans generation ne cree toujours rien',
+    restSansGen.status === 403
+      && restSansGen.json?.code === 'GENERATION_ABSENTE'
+      && !(await db.collection('generations_actives').doc(uidRestException).get()).exists
+      && (await compterHistoriqueUid(uidRestException)) === 0,
+    `status=${restSansGen.status} code=${restSansGen.json?.code || ''}`,
+  );
+  await appel('POST', '/account/generation', { token: tokenRestException, body: {} });
+  const generationRestException = await db.collection('generations_actives').doc(uidRestException).get();
+  const claimsRestException = (await auth.getUser(uidRestException)).customClaims || {};
+  await auth.setCustomUserClaims(uidRestException, {});
+  const tokenRestSansClaim = await jetonPour(uidRestException, `${uidRestException}@test.local`);
+  await auth.setCustomUserClaims(uidRestException, claimsRestException);
+  const restOk = await appel('POST', '/account/generation/restaurer', {
+    token: tokenRestSansClaim,
+    body: {},
+  });
+  const generationRestApres = await db.collection('generations_actives').doc(uidRestException).get();
+  noter(
+    'la restauration reussie ne cree pas de generation',
+    restOk.status === 200
+      && restOk.json?.resultat === 'restauree'
+      && generationRestApres.data()?.generation === generationRestException.data()?.generation
+      && (await compterHistoriqueUid(uidRestException)) === 1,
+    `status=${restOk.status}`,
+  );
+
+  const ambiguDelete = await obtenirJetonAuthDateAmbigue(`invite-ambigu-delete-${suffixeSuppression}`);
+  const deleteAmbigu = await appel('POST', '/account/delete', {
+    token: ambiguDelete.token,
+    body: {},
+  });
+  noter(
+    'la suppression conserve AUTH_DATE_AMBIGUE hors exception de generation',
+    deleteAmbigu.status === 401
+      && deleteAmbigu.json?.code === 'AUTH_DATE_AMBIGUE'
+      && !(await db.collection('generations_actives').doc(ambiguDelete.uid).get()).exists
+      && !(await db.collection('suppressions_en_cours').doc(ambiguDelete.uid).get()).exists,
+    `status=${deleteAmbigu.status} code=${deleteAmbigu.json?.code || ''}`,
   );
 
   const uidRetarde = `invite-mig-retardee-${suffixeSuppression}`;
