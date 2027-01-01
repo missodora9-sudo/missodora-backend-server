@@ -10,6 +10,11 @@ import Stripe from 'stripe';
 process.env.METADATA_SERVER_DETECTION = 'none';
 delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
 
+const firestoreEmulatorHost = process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8180';
+const authEmulatorHost = process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9199';
+process.env.FIRESTORE_EMULATOR_HOST = firestoreEmulatorHost;
+process.env.FIREBASE_AUTH_EMULATOR_HOST = authEmulatorHost;
+
 const dossier = path.dirname(fileURLToPath(import.meta.url));
 const secretWebhook = 'whsec_test_missodora_emulator';
 const stripeOutil = new Stripe('sk_test_missodora_flash_http_not_a_real_key');
@@ -29,10 +34,10 @@ if (process.env.MISSODORA_ENV !== 'test') arret('MISSODORA_ENV doit valoir test.
 if (projets.length === 0 || projets.some((id) => id !== 'demo-no-project')) {
   arret('le projet doit etre demo-no-project.');
 }
-if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8180') {
+if (!['127.0.0.1:8180', '127.0.0.1:8280'].includes(firestoreEmulatorHost)) {
   arret('Firestore Emulator inattendu.');
 }
-if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9199') {
+if (!['127.0.0.1:9199', '127.0.0.1:9299'].includes(authEmulatorHost)) {
   arret('Auth Emulator inattendu.');
 }
 if (process.env.GOOGLE_APPLICATION_CREDENTIALS) arret('GOOGLE_APPLICATION_CREDENTIALS est present.');
@@ -79,8 +84,8 @@ async function verifierEmulateurs() {
   let firestore;
   let auth;
   try {
-    firestore = await lireTexte('http://127.0.0.1:8180/');
-    auth = await lireTexte('http://127.0.0.1:9199/');
+    firestore = await lireTexte(`http://${firestoreEmulatorHost}/`);
+    auth = await lireTexte(`http://${authEmulatorHost}/`);
   } catch (error) {
     arret(`emulateurs injoignables : ${error.message}`);
   }
@@ -345,7 +350,7 @@ try {
   async function echangerJeton(uidCompte) {
     const jetonPersonnalise = await auth.createCustomToken(uidCompte);
     const echange = await fetch(
-      'http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
+      `http://${authEmulatorHost}/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project`,
       {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -388,8 +393,8 @@ try {
     GCLOUD_PROJECT: 'demo-no-project',
     GOOGLE_CLOUD_PROJECT: 'demo-no-project',
     FIREBASE_PROJECT_ID: 'demo-no-project',
-    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8180',
-    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9199',
+    FIRESTORE_EMULATOR_HOST: firestoreEmulatorHost,
+    FIREBASE_AUTH_EMULATOR_HOST: authEmulatorHost,
     STRIPE_SECRET_KEY: process.env.STRIPE_SECRET_KEY,
     STRIPE_WEBHOOK_SECRET: secretWebhook,
     PORT: port,
