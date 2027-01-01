@@ -72,11 +72,11 @@ if (isIsolatedTest) {
   delete process.env.GOOGLE_APPLICATION_CREDENTIALS;
   const expectedProject = "demo-no-project";
 
-  if (process.env.FIRESTORE_EMULATOR_HOST !== "127.0.0.1:8180") {
+  if (process.env.FIRESTORE_EMULATOR_HOST !== `127.0.0.1:${process.env.FIRESTORE_EMULATOR_PORT || "8180"}`) {
     throw new Error("ISOLATION REFUSÉE : Firestore Emulator incorrect.");
   }
 
-  if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== "127.0.0.1:9199") {
+  if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== `127.0.0.1:${process.env.FIREBASE_AUTH_EMULATOR_PORT || "9199"}`) {
     throw new Error("ISOLATION REFUSÉE : Authentication Emulator incorrect.");
   }
 
@@ -4617,6 +4617,10 @@ app.post("/account/generation/restaurer", requireUser, async (req, res) => {
         generationActive.generation,
         generationActive.incarnation,
         identite.creationTime,
+      );
+      await moduleSessionsInvitees.marquerClaimGenerationEcrit(
+        req.uid,
+        generationActive.generation,
       );
     } catch (claimError) {
       console.error(

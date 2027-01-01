@@ -25,10 +25,16 @@ if (process.env.MISSODORA_ENV !== 'test') arret('MISSODORA_ENV doit valoir test.
 if (projets.length === 0 || projets.some((id) => id !== 'demo-no-project')) {
   arret('le projet doit etre demo-no-project.');
 }
-if (process.env.FIRESTORE_EMULATOR_HOST !== '127.0.0.1:8180') {
+const HOTE_EMULATEUR = '127.0.0.1';
+const PORT_FIRESTORE = String(process.env.FIRESTORE_EMULATOR_PORT || '8180');
+const PORT_AUTH = String(process.env.FIREBASE_AUTH_EMULATOR_PORT || '9199');
+const FIRESTORE_HOST = `${HOTE_EMULATEUR}:${PORT_FIRESTORE}`;
+const AUTH_HOST = `${HOTE_EMULATEUR}:${PORT_AUTH}`;
+
+if (process.env.FIRESTORE_EMULATOR_HOST !== FIRESTORE_HOST) {
   arret('Firestore Emulator inattendu.');
 }
-if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== '127.0.0.1:9199') {
+if (process.env.FIREBASE_AUTH_EMULATOR_HOST !== AUTH_HOST) {
   arret('Auth Emulator inattendu.');
 }
 if (process.env.GOOGLE_APPLICATION_CREDENTIALS) {
@@ -53,7 +59,7 @@ let journal = [];
 
 function noter(nom, ok, detail = '') {
   resultats.push({ nom, ok, detail });
-  console.log(`${ok ? 'OK  ' : 'ECHEC'} ${nom}${detail ? ` — ${detail}` : ''}`);
+  console.log(`${ok ? 'OK  ' : 'ECHEC'} ${nom}${detail ? `— ${detail}` : ''}`);
   if (!ok) throw new Error(nom);
 }
 
@@ -63,8 +69,8 @@ async function lireTexte(url) {
 }
 
 async function verifierEmulateurs() {
-  const firestore = await lireTexte('http://127.0.0.1:8180/');
-  const authReponse = await lireTexte('http://127.0.0.1:9199/');
+  const firestore = await lireTexte(`http://${FIRESTORE_HOST}/`);
+  const authReponse = await lireTexte(`http://${AUTH_HOST}/`);
   if (firestore.status !== 200 || !firestore.texte.includes('Ok')) {
     arret('le port 8180 ne repond pas comme l emulateur Firestore.');
   }
@@ -82,7 +88,7 @@ async function jetonPour(uid, email) {
   }
   const jetonPersonnalise = await auth.createCustomToken(uid);
   const response = await fetch(
-    'http://127.0.0.1:9199/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project',
+    `http://${AUTH_HOST}/identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=demo-no-project`,
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -190,8 +196,8 @@ async function demarrerServeur() {
     GCLOUD_PROJECT: 'demo-no-project',
     GOOGLE_CLOUD_PROJECT: 'demo-no-project',
     FIREBASE_PROJECT_ID: 'demo-no-project',
-    FIRESTORE_EMULATOR_HOST: '127.0.0.1:8180',
-    FIREBASE_AUTH_EMULATOR_HOST: '127.0.0.1:9199',
+    FIRESTORE_EMULATOR_HOST: FIRESTORE_HOST,
+    FIREBASE_AUTH_EMULATOR_HOST: AUTH_HOST,
     PORT: PORT_SUITE,
   };
   delete envServeur.GOOGLE_APPLICATION_CREDENTIALS;
@@ -411,6 +417,59 @@ try {
     `init=${initClaimEcrit.status} retry=${retryClaimEcrit.status}`,
   );
 
+  const uidRestClaimEcrit = `gen-restauration-claim-ecrit-${suffixe}`;
+  const tokenRestClaimEcrit = await creerCompte(uidRestClaimEcrit);
+  const initRestClaimEcrit = await appel('POST', '/account/generation', {
+    token: tokenRestClaimEcrit,
+    body: {},
+    headers: { 'x-missodora-test-echec-claim-ecrit': '1' },
+  });
+  const genRestClaimEcritAvant = await lireGeneration(uidRestClaimEcrit);
+  const histRestClaimEcritAvant = genRestClaimEcritAvant
+    ? await lireHistorique(genRestClaimEcritAvant.generation)
+    : null;
+  const claimsRestClaimEcritAvant = await claimsDe(uidRestClaimEcrit);
+  const tokenMiddlewareAvant = await jetonPour(uidRestClaimEcrit, uidRestClaimEcrit + '@test.local');
+  const middlewareAvant = await appel('POST', '/profile/email-verification/confirm', {
+    token: tokenMiddlewareAvant,
+    body: { code: 'x' },
+  });
+  const restClaimEcrit = await appel('POST', '/account/generation/restaurer', {
+    token: tokenRestClaimEcrit,
+    body: {},
+  });
+  const tokenMiddlewareApres = await jetonPour(uidRestClaimEcrit, uidRestClaimEcrit + '@test.local');
+  const middlewareApres = await appel('POST', '/profile/email-verification/confirm', {
+    token: tokenMiddlewareApres,
+    body: { code: 'x' },
+  });
+  noter(
+    "5c middleware refuse claimEcrit false et accepte apres restauration",
+    middlewareAvant.status === 403
+      && middlewareAvant.json?.error === "CLAIM_GENERATION_NON_CONFIRME"
+      && middlewareApres.status === 400
+      && middlewareApres.json?.error === "Veuillez saisir un code à 6 chiffres.",
+    `avant=${middlewareAvant.status}/${middlewareAvant.json?.error} apres=${middlewareApres.status}/${middlewareApres.json?.error}`,
+  );
+  const genRestClaimEcritApres = await lireGeneration(uidRestClaimEcrit);
+  const histRestClaimEcritApres = genRestClaimEcritAvant
+    ? await lireHistorique(genRestClaimEcritAvant.generation)
+    : null;
+  noter(
+    '5b restauration retablit claimEcrit apres echec initial',
+    initRestClaimEcrit.status === 503
+      && genRestClaimEcritAvant?.claimEcrit === false
+      && histRestClaimEcritAvant?.claimEcrit === false
+      && claimsRestClaimEcritAvant.missodoraGeneration === genRestClaimEcritAvant?.generation
+      && claimsRestClaimEcritAvant.missodoraIncarnation === genRestClaimEcritAvant?.incarnation
+      && restClaimEcrit.status === 200
+      && restClaimEcrit.json?.resultat === 'restauree'
+      && genRestClaimEcritApres?.generation === genRestClaimEcritAvant?.generation
+      && genRestClaimEcritApres?.claimEcrit === true
+      && histRestClaimEcritApres?.claimEcrit === true
+      && (await compterHistorique(uidRestClaimEcrit)) === 1,
+    `init=${initRestClaimEcrit.status} restauration=${restClaimEcrit.status} claimEcrit=${genRestClaimEcritApres?.claimEcrit}`,
+  );
   const uidJetonSansClaim = `gen-jeton-sans-claim-${suffixe}`;
   const tokenJetonSansClaim = await creerCompte(uidJetonSansClaim);
   await appel('POST', '/account/generation', { token: tokenJetonSansClaim, body: {} });
